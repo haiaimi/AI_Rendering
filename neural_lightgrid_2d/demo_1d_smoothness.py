@@ -6,17 +6,15 @@
 
 from __future__ import annotations
 
+import os
+
+# 先 import demo, 它会在顶层跑 _pick_interactive_backend / stdout UTF-8 /
+# CJK 字体注册, 处理 macOS/Windows/Linux 跨平台 backend 探测。
+import demo  # 复用 demo.py 里的 _init_mlp / _mlp_forward / 等
+
 import matplotlib
-
-try:
-    matplotlib.use("MacOSX")
-except Exception:
-    pass
-
 import matplotlib.pyplot as plt
 import numpy as np
-
-import demo  # 复用 demo.py 里的 _init_mlp / _mlp_forward / 等
 
 
 def encode(X: np.ndarray, freqs: np.ndarray) -> np.ndarray:
@@ -107,7 +105,8 @@ def main() -> None:
     fig.suptitle("MLP 从离散训练点 → 连续平滑推理 (1D 直观验证)",
                  fontsize=13)
     fig.tight_layout()
-    out = "/Users/haiaimi/Dev_repo/AI_Learning/neural_lightgrid_2d/result_1d.png"
+    out_dir = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.join(out_dir, "result_1d.png")
     plt.savefig(out, dpi=140)
     print(f"已保存: {out}")
     if matplotlib.get_backend().lower() != "agg":

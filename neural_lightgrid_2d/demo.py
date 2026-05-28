@@ -13,16 +13,40 @@ from dataclasses import dataclass
 from typing import Tuple
 
 import os
+import sys
+import importlib
 import matplotlib
 
 import numpy as np
 from scipy.optimize import minimize
 
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
 def _pick_interactive_backend() -> None:
-    """优先选可弹窗的 backend；都不行就退回 Agg + 保存图片"""
-    for be in ("MacOSX", "QtAgg", "Qt5Agg", "TkAgg"):
+    """优先选可弹窗的 backend；都不行就退回 Agg + 保存图片
+
+    注意：matplotlib.use(be) 是惰性的，即使后端模块根本无法加载也不会立刻报错，
+    所以这里先 import 后端模块以确认可用，再调用 matplotlib.use。"""
+    backend_modules = {
+        "MacOSX": "matplotlib.backends.backend_macosx",
+        "QtAgg": "matplotlib.backends.backend_qtagg",
+        "Qt5Agg": "matplotlib.backends.backend_qt5agg",
+        "TkAgg": "matplotlib.backends.backend_tkagg",
+    }
+    candidates = []
+    if sys.platform == "darwin":
+        candidates.append("MacOSX")
+    candidates += ["QtAgg", "Qt5Agg", "TkAgg"]
+
+    for be in candidates:
         try:
+            importlib.import_module(backend_modules[be])
             matplotlib.use(be, force=True)
             return
         except Exception:
@@ -36,13 +60,21 @@ from matplotlib import font_manager as _fm  # noqa: E402
 
 
 def _setup_cjk_font() -> bool:
-    """注册 macOS 常见中文字体，成功返回 True"""
+    """注册 macOS / Windows / Linux 常见中文字体，成功返回 True"""
+    win_fonts_dir = os.environ.get("WINDIR", r"C:\Windows")
+    win_fonts_dir = os.path.join(win_fonts_dir, "Fonts")
     candidates_paths = [
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/STHeiti Light.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/Library/Fonts/Arial Unicode.ttf",
+        os.path.join(win_fonts_dir, "msyh.ttc"),
+        os.path.join(win_fonts_dir, "msyhbd.ttc"),
+        os.path.join(win_fonts_dir, "simhei.ttf"),
+        os.path.join(win_fonts_dir, "simsun.ttc"),
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     ]
     for p in candidates_paths:
         if os.path.exists(p):
@@ -59,6 +91,12 @@ def _setup_cjk_font() -> bool:
         "Hiragino Sans GB",
         "Songti SC",
         "Arial Unicode MS",
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "SimHei",
+        "SimSun",
+        "Noto Sans CJK SC",
+        "WenQuanYi Micro Hei",
     ):
         if name in available:
             plt.rcParams["font.sans-serif"] = [name] + plt.rcParams["font.sans-serif"]
@@ -766,6 +804,52 @@ def _mlp_apply_grads(
         ly["b"] -= cur_lr * db
 
 
+def _init_adam_state(layers: list[dict]) -> list[dict]:
+    """为每个层分配 Adam 的一/二阶动量 buffer (m, v) 和时间步 t。"""
+    return [
+        {
+            "mW": np.zeros_like(ly["W"]), "vW": np.zeros_like(ly["W"]),
+            "mb": np.zeros_like(ly["b"]), "vb": np.zeros_like(ly["b"]),
+        }
+        for ly in layers
+    ]
+
+
+def _mlp_apply_grads_adam(
+    layers: list[dict],
+    grads: list[tuple],
+    state: list[dict],
+    cur_lr: float,
+    t: int,
+    beta1: float = 0.9,
+    beta2: float = 0.999,
+    eps: float = 1e-8,
+    weight_decay: float = 0.0,
+) -> None:
+    """Adam 优化器: W -= lr · m̂ / (√v̂ + ε), 带偏差校正。
+    weight_decay 走 AdamW 风格 (decoupled), 不混进梯度。
+    """
+    bc1 = 1.0 - beta1 ** t
+    bc2 = 1.0 - beta2 ** t
+    for ly, (dW, db), st in zip(layers, grads, state):
+        # 一阶 / 二阶动量更新
+        st["mW"] = beta1 * st["mW"] + (1.0 - beta1) * dW
+        st["vW"] = beta2 * st["vW"] + (1.0 - beta2) * (dW * dW)
+        st["mb"] = beta1 * st["mb"] + (1.0 - beta1) * db
+        st["vb"] = beta2 * st["vb"] + (1.0 - beta2) * (db * db)
+        # 偏差校正
+        mW_hat = st["mW"] / bc1
+        vW_hat = st["vW"] / bc2
+        mb_hat = st["mb"] / bc1
+        vb_hat = st["vb"] / bc2
+        # 参数更新
+        ly["W"] -= cur_lr * (
+            mW_hat / (np.sqrt(vW_hat) + eps)
+            + weight_decay * ly["W"]  # AdamW: decoupled wd
+        )
+        ly["b"] -= cur_lr * mb_hat / (np.sqrt(vb_hat) + eps)
+
+
 def _make_fourier_freqs(
     n_freqs: int, sigma: float = 6.0
 ) -> np.ndarray:
@@ -839,6 +923,330 @@ def mlp_eval_batch(params: dict, X: np.ndarray) -> np.ndarray:
     Xe = _maybe_encode(params, X)
     out, _, _ = _mlp_forward(params["layers"], Xe)
     return out.ravel()
+
+
+# ---------------------------------------------------------------------------
+# Probe SH 数据压缩 (与 Φ_p 权重 MLP 互相独立; 这里压缩的是 L_p 而非 Φ_p)
+#
+# 想法: 训练一个 MLP, 输入 probe 位置 (2D), 输出该 probe 的 SH 系数 (5D)。
+# Runtime 只需要在 P 个 probe 位置处评估, 不要求 probe 之间是什么样子。
+# 训完用还原的 SH 数组覆盖原始 probe_sh, 下游渲染 0 改动。
+#
+# 2D demo 里 9 probe × 5 系数 = 45 floats, 任何 MLP 都比它大;
+# 把 grid_n 调到 10+ 才能看到真正的压缩比 (>1×)。
+# ---------------------------------------------------------------------------
+
+
+def count_mlp_params(layers: list[dict]) -> int:
+    """累计 MLP 全部权重 + 偏置数。"""
+    return sum(ly["W"].size + ly["b"].size for ly in layers)
+
+
+def train_probe_sh_mlp(
+    probe_pos: np.ndarray,
+    probe_sh: np.ndarray,
+    hidden: int = 16,
+    n_hidden: int = 2,
+    n_freqs: int = 4,
+    fourier_sigma: float = 2.5,
+    weight_decay: float = 0.0,
+    steps: int = 4000,
+    lr: float | None = None,
+    seed: int = 0,
+    optimizer: str = "adam",
+    normalize_sh: bool = True,
+) -> dict:
+    """用一个小 MLP 拟合 probe 位置 → probe SH 系数 的映射。
+
+    输入  : probe_pos (P, 2)
+    输出  : probe_sh  (P, D)   D 通常 = SH_BASIS_COUNT = 5
+    目标  : MSE(MLP(pos), target_sh) → 0  (希望直接 overfit)
+
+    技巧 (针对过拟合任务):
+      - optimizer="adam" : Adam 自适应 lr + 动量, 比 SGD 快 5-10×
+      - normalize_sh=True: SH 各通道 (mean, std) 归一化, 解决系数量级
+        差异主导优化的问题 (DC ~ 1-3 vs 高阶 ~ 0.1)
+      - weight_decay=0   : overfit 模式不要正则
+      - cosine LR        : 比 step 衰减收敛更深
+    """
+    rng = np.random.default_rng(seed)
+    freqs = _make_fourier_freqs(n_freqs, fourier_sigma)
+    X = probe_pos.astype(np.float64)
+    if n_freqs > 0:
+        X_enc = _fourier_encode(X, freqs)
+        in_dim = 4 * n_freqs
+    else:
+        X_enc = X
+        in_dim = X.shape[1]
+    out_dim = int(probe_sh.shape[1])
+    layers = _init_mlp(in_dim, hidden, out_dim, n_hidden, rng)
+
+    # ---- per-channel 归一化 ----
+    # 让每个 SH 通道方差 ≈ 1, 优化器对各通道一视同仁
+    y_raw = probe_sh.astype(np.float64)
+    if normalize_sh:
+        y_mean = y_raw.mean(axis=0, keepdims=True)  # (1, D)
+        y_std = y_raw.std(axis=0, keepdims=True) + 1e-6
+        y = (y_raw - y_mean) / y_std
+    else:
+        y_mean = np.zeros((1, out_dim))
+        y_std = np.ones((1, out_dim))
+        y = y_raw
+    N = max(1, len(y))
+
+    # Adam 推荐 lr 0.005, SGD 0.02
+    if lr is None:
+        lr = 0.005 if optimizer == "adam" else 0.02
+
+    adam_state = _init_adam_state(layers) if optimizer == "adam" else None
+
+    loss = float("inf")
+    loss_raw = float("inf")
+    for step in range(steps):
+        # cosine LR 退火: 从 lr 平滑退到 lr·0.01
+        progress = step / max(1, steps - 1)
+        cur_lr = lr * (0.01 + 0.99 * 0.5 * (1.0 + np.cos(np.pi * progress)))
+
+        out, zs, acts = _mlp_forward(layers, X_enc)
+        err = out - y
+        loss = float(np.mean(err * err))  # 归一化空间的 MSE
+        # 还原到原空间的 MSE, 用于日志和早停
+        out_raw = out * y_std + y_mean
+        err_raw = out_raw - y_raw
+        loss_raw = float(np.mean(err_raw * err_raw))
+        if loss_raw < 1e-12:
+            break
+        grads = _mlp_backward(layers, zs, acts, 2 * err / N)
+        if optimizer == "adam":
+            _mlp_apply_grads_adam(
+                layers, grads, adam_state, cur_lr, t=step + 1,
+                weight_decay=weight_decay,
+            )
+        else:
+            _mlp_apply_grads(
+                layers, grads, cur_lr, weight_decay=weight_decay,
+            )
+
+    return {
+        "layers": layers,
+        "loss": loss_raw,  # 报告原空间 MSE, 跟 RMSE 一致
+        "fourier_freqs": freqs,
+        "out_dim": out_dim,
+        "y_mean": y_mean,
+        "y_std": y_std,
+        "optimizer": optimizer,
+        "normalize_sh": normalize_sh,
+    }
+
+
+def eval_probe_sh_mlp_batch(
+    params: dict, positions: np.ndarray
+) -> np.ndarray:
+    """批量评估: (N, 2) → (N, D) 的 SH 系数。
+    如果训练时做了 per-channel 归一化, 这里反归一化回原始尺度。
+    """
+    Xe = _maybe_encode(params, positions.astype(np.float64))
+    out, _, _ = _mlp_forward(params["layers"], Xe)
+    y_mean = params.get("y_mean")
+    y_std = params.get("y_std")
+    if y_mean is not None and y_std is not None:
+        out = out * y_std + y_mean
+    return out
+
+
+# ---------- Probe SH: MBD (Moving Basis Decomposition) -----------------
+# Brick 版: 每 brick_n×brick_n 个 probe 为一个 brick, 在 brick 内 SVD 找局部基
+#   SH(x) ≈ Σ_k w_k · basis_k + mean_b     (x 属于 brick b)
+#   basis_k  : 该 brick 内的 K 个 SH 模式 (局部 SVD)
+#   w_k      : 每个 probe 一组权重 (只在 probe 位置存/取)
+
+
+def _pos_to_probe_index(
+    pos: np.ndarray, grid_n: int, margin: float, size: float,
+) -> int:
+    """2D 坐标 → probe 网格线性下标 (row-major, 与 make_probe_grid 一致)"""
+    xs = np.linspace(margin, size - margin, grid_n)
+    ys = np.linspace(margin, size - margin, grid_n)
+    if grid_n > 1:
+        ix = int(np.round((pos[0] - xs[0]) / (xs[1] - xs[0])))
+        iy = int(np.round((pos[1] - ys[0]) / (ys[1] - ys[0])))
+    else:
+        ix = iy = 0
+    ix = int(np.clip(ix, 0, grid_n - 1))
+    iy = int(np.clip(iy, 0, grid_n - 1))
+    return iy * grid_n + ix
+
+
+def count_mbd_params(params: dict) -> int:
+    """Brick MBD 存储量 = Σ_brick (K·D + n_probe·K + D)"""
+    total = 0
+    D = params["D"]
+    for b in params["bricks"]:
+        K = b["rank"]
+        n = len(b["indices"])
+        total += K * D + n * K + D
+    return total
+
+
+def _mbd_rank_from_svd(S: np.ndarray, rank: int | None, n: int, D: int) -> int:
+    if rank is None or rank <= 0:
+        var_cum = np.cumsum(S ** 2) / (np.sum(S ** 2) + 1e-12)
+        K = int(np.searchsorted(var_cum, 0.999) + 1)
+    else:
+        K = rank
+    return max(1, min(K, min(n, D, len(S))))
+
+
+def compress_probe_sh_mbd(
+    probe_pos: np.ndarray,
+    probe_sh: np.ndarray,
+    grid_n: int,
+    margin: float,
+    size: float,
+    rank: int | None = None,
+    brick_n: int = 4,
+) -> dict:
+    """Brick MBD: 按 brick_n×brick_n probe 分块, 每块内 SVD 提取局部基。
+
+    每个 brick 存:
+      - basis  (K, D)   局部 SH 模式
+      - weights (n, K)  每个 probe 在该基下的系数
+      - mean   (1, D)   brick 内均值
+    runtime 只在 probe 位置查表还原 (不做 brick 间插值)。
+    """
+    Y = probe_sh.astype(np.float64)
+    P, D = Y.shape
+    brick_n = max(1, int(brick_n))
+    n_bricks_side = (grid_n + brick_n - 1) // brick_n
+
+    bricks: list[dict] = []
+    probe_map: list[tuple[int, int] | None] = [None] * P
+    recon = np.zeros_like(Y)
+
+    for bi in range(n_bricks_side):
+        for bj in range(n_bricks_side):
+            i0 = bi * brick_n
+            i1 = min((bi + 1) * brick_n, grid_n)
+            j0 = bj * brick_n
+            j1 = min((bj + 1) * brick_n, grid_n)
+            indices: list[int] = []
+            for iy in range(j0, j1):
+                for ix in range(i0, i1):
+                    indices.append(iy * grid_n + ix)
+            if not indices:
+                continue
+            idx_arr = np.array(indices, dtype=int)
+            Y_b = Y[idx_arr]
+            n_b = len(idx_arr)
+            y_mean_b = Y_b.mean(axis=0, keepdims=True)
+            Y_c = Y_b - y_mean_b
+
+            U, S, Vt = np.linalg.svd(Y_c, full_matrices=False)
+            K = _mbd_rank_from_svd(S, rank, n_b, D)
+            basis_b = Vt[:K, :]                   # (K, D)  奇异向量
+            weights_b = U[:, :K] * S[:K]          # (n_b, K)  系数 × σ
+            recon_b = weights_b @ basis_b + y_mean_b
+            recon[idx_arr] = recon_b
+
+            brick_idx = len(bricks)
+            bricks.append({
+                "indices": idx_arr,
+                "basis": basis_b,
+                "mean": y_mean_b,
+                "weights": weights_b,
+                "rank": K,
+                "i0": i0, "j0": j0, "i1": i1, "j1": j1,
+            })
+            for local_i, gidx in enumerate(idx_arr):
+                probe_map[gidx] = (brick_idx, local_i)
+
+    mse = float(np.mean((recon - Y) ** 2))
+    ranks = [b["rank"] for b in bricks]
+    return {
+        "mode": "brick",
+        "brick_n": brick_n,
+        "grid_n": grid_n,
+        "margin": margin,
+        "size": size,
+        "D": D,
+        "bricks": bricks,
+        "probe_map": probe_map,
+        "rank": max(ranks) if ranks else 1,
+        "rank_min": min(ranks) if ranks else 1,
+        "n_bricks": len(bricks),
+        "loss": mse,
+    }
+
+
+def eval_probe_sh_mbd_batch(
+    params: dict, positions: np.ndarray
+) -> np.ndarray:
+    """批量评估 Brick MBD: (N, 2) → (N, D)"""
+    bricks = params["bricks"]
+    probe_map = params["probe_map"]
+    grid_n = params["grid_n"]
+    margin = params["margin"]
+    size = params["size"]
+    D = params["D"]
+    out = np.zeros((len(positions), D), dtype=np.float64)
+    for i, pos in enumerate(positions.astype(np.float64)):
+        gidx = _pos_to_probe_index(pos, grid_n, margin, size)
+        entry = probe_map[gidx]
+        if entry is None:
+            continue
+        brick_idx, local_i = entry
+        b = bricks[brick_idx]
+        out[i] = b["weights"][local_i] @ b["basis"] + b["mean"]
+    return out
+
+
+def _log_probe_compress_stats(
+    label: str,
+    probe_sh: np.ndarray,
+    probe_sh_recon: np.ndarray,
+    n_stored: int,
+) -> dict:
+    """打印并返回压缩统计 dict"""
+    orig_floats = int(probe_sh.size)
+    orig_bytes = orig_floats * 4
+    stored_bytes = n_stored * 4
+    ratio = orig_bytes / stored_bytes if stored_bytes > 0 else 0.0
+    per_probe_rmse = np.sqrt(
+        np.mean((probe_sh_recon - probe_sh) ** 2, axis=1)
+    )
+    max_abs = float(np.max(np.abs(probe_sh_recon - probe_sh)))
+    mse = float(np.mean((probe_sh_recon - probe_sh) ** 2))
+    print(
+        f"  原始 SH: {probe_sh.shape[0]} probes × "
+        f"{probe_sh.shape[1]} 系数 = {orig_floats} floats "
+        f"({orig_bytes} B @ float32)"
+    )
+    print(
+        f"  {label} 存储: {n_stored} floats ({stored_bytes} B @ float32)"
+    )
+    if ratio >= 1.0:
+        print(f"  压缩比: {ratio:.2f}× (压缩成功)")
+    else:
+        print(
+            f"  压缩比: {ratio:.2f}×  "
+            f"⚠ 实际是膨胀 {1.0/ratio:.1f}×"
+        )
+    print(
+        f"  最终拟合 MSE: {mse:.3e}  RMSE: {np.sqrt(mse):.4f}  "
+        f"max |err|: {max_abs:.4f}"
+    )
+    print(
+        f"  per-probe RMSE (前 {min(8, len(per_probe_rmse))} 个): "
+        + " ".join(f"{r:.3f}" for r in per_probe_rmse[:8])
+    )
+    return {
+        "ratio": ratio,
+        "params": n_stored,
+        "orig_bytes": orig_bytes,
+        "stored_bytes": stored_bytes,
+        "rmse": float(np.sqrt(mse)),
+        "max_abs": max_abs,
+    }
 
 
 # ---------- Product Field (PPT) ----------------------------------------
@@ -1241,12 +1649,26 @@ def run_demo(
     seed: int = 42,
     res: int = 120,
     num_samples: int = 8000,
+    grid_n: int = 8,
+    probe_compress: str = "none",
+    probe_mlp_hidden: int = 16,
+    probe_mlp_layers: int = 2,
+    probe_mlp_freqs: int = 4,
+    probe_mlp_steps: int = 4000,
+    probe_mlp_optimizer: str = "adam",
+    probe_mlp_normalize: bool = True,
+    probe_mbd_rank: int = 0,
+    probe_mbd_brick_n: int = 4,
+    mlp_steps: int = 4000,
+    skip_slsqp: bool = False,
+    bilinear_only: bool = False,
 ) -> None:
     rng = np.random.default_rng(seed)
     scene = Scene2D(
         walls=[
             # 中间一面竖墙, 中间留洞 y∈[0.40, 0.60]
-            # 墙 x=0.614, 介于 probe x=0.557 与 0.671 之间 (8×8 grid, 间距≈0.114)
+            # 3×3 grid (margin=0.1, 间距=0.4) → probe x = 0.1 / 0.5 / 0.9;
+            # 墙 x=0.614 落在 probe x=0.5 与 x=0.9 这两列之间, 离 0.5 列约 0.11
             Wall(x0=0.614, y0=0.00, y1=0.40),
             Wall(x0=0.614, y0=0.60, y1=1.00),
         ],
@@ -1261,10 +1683,89 @@ def run_demo(
         ],
     )
 
-    grid_n = 8
     margin = 0.1
     probe_pos = make_probe_grid(grid_n, margin, scene.size)
     probe_sh = bake_probes(scene, probe_pos)
+
+    # ====================================================================
+    # Probe SH 数据压缩 (可选): 训练 MLP 拟合 pos → SH。
+    # 注意: 这压缩的是 L_p (probe 自身的 radiance SH), 跟 Φ_p 权重函数 MLP
+    # 是完全独立的事; runtime 也只在 probe 位置处评估这个网络。
+    #
+    # 这里同时保留原始 probe_sh 和压缩后的 probe_sh_comp:
+    #   - 主图 (fig1) 继续用原始 SH 渲染 (作为参考)
+    #   - 压缩开启时另开 fig3 做"原始 vs 压缩"对比, 直观看压缩造成的误差
+    # ====================================================================
+    # bilinear_only 模式必须开 compression, 否则没有"压缩后效果"可比
+    if bilinear_only and probe_compress == "none":
+        print(
+            "[bilinear-only] probe_compress 自动改为 'both' "
+            "(MLP + MBD 对比)"
+        )
+        probe_compress = "both"
+
+    use_mlp = probe_compress in ("mlp", "both")
+    use_mbd = probe_compress in ("mbd", "both")
+
+    probe_sh_compress_info: dict = {"mode": probe_compress}
+    probe_sh_comp_mlp: np.ndarray | None = None
+    probe_sh_comp_mbd: np.ndarray | None = None
+    info_mlp: dict | None = None
+    info_mbd: dict | None = None
+
+    if use_mlp:
+        print(
+            f"\n[Probe SH 压缩 · MLP] "
+            f"hidden={probe_mlp_hidden}, layers={probe_mlp_layers}, "
+            f"freqs={probe_mlp_freqs}, steps={probe_mlp_steps}, "
+            f"opt={probe_mlp_optimizer}, normalize={probe_mlp_normalize}"
+        )
+        sh_mlp = train_probe_sh_mlp(
+            probe_pos, probe_sh,
+            hidden=probe_mlp_hidden,
+            n_hidden=probe_mlp_layers,
+            n_freqs=probe_mlp_freqs,
+            steps=probe_mlp_steps,
+            seed=seed,
+            optimizer=probe_mlp_optimizer,
+            normalize_sh=probe_mlp_normalize,
+        )
+        probe_sh_comp_mlp = eval_probe_sh_mlp_batch(sh_mlp, probe_pos)
+        info_mlp = _log_probe_compress_stats(
+            "MLP", probe_sh, probe_sh_comp_mlp,
+            count_mlp_params(sh_mlp["layers"]),
+        )
+        probe_sh_compress_info["mlp"] = info_mlp
+
+    if use_mbd:
+        rank = probe_mbd_rank if probe_mbd_rank > 0 else None
+        print(
+            f"\n[Probe SH 压缩 · MBD brick] "
+            f"brick={probe_mbd_brick_n}×{probe_mbd_brick_n}, "
+            f"rank={rank or 'auto'}"
+        )
+        sh_mbd = compress_probe_sh_mbd(
+            probe_pos, probe_sh, grid_n, margin, scene.size,
+            rank=rank, brick_n=probe_mbd_brick_n,
+        )
+        probe_sh_comp_mbd = eval_probe_sh_mbd_batch(sh_mbd, probe_pos)
+        mbd_params = count_mbd_params(sh_mbd)
+        print(
+            f"  {sh_mbd['n_bricks']} bricks, "
+            f"rank K={sh_mbd['rank_min']}~{sh_mbd['rank']}"
+        )
+        info_mbd = _log_probe_compress_stats(
+            "MBD", probe_sh, probe_sh_comp_mbd, mbd_params,
+        )
+        probe_sh_compress_info["mbd"] = info_mbd
+
+    # 向后兼容: probe_sh_comp 指向 MLP (若存在)
+    probe_sh_comp = probe_sh_comp_mlp
+    if use_mlp and use_mbd:
+        print("\n  → 原始 probe_sh 保留; MLP / MBD 压缩结果分别用于对比")
+    elif use_mlp or use_mbd:
+        print("\n  → 原始 probe_sh 保留; 压缩 SH 用于对比图")
+
     # 调试: 打印每个 probe 烘焙时能看到哪些光源 (通过墙壁遮挡测试)
     print("\n[Probe 烘焙 visibility 调试]")
     for p_idx, pp in enumerate(probe_pos):
@@ -1281,6 +1782,122 @@ def run_demo(
     omega = np.array([1.0, 0.0])  # 观察方向：向右看（光源也在右侧）
     gt_field = ground_truth_field(scene, res, omega)
 
+    # ====================================================================
+    # bilinear-only 极简模式: 只画 GT + 双线性(原始 SH) + 双线性(压缩 SH) + Diff
+    # 跳过 SLSQP, 扩散, Φ_p per-probe MLP, fig1/fig2/fig3 等全部重计算
+    # 用途: 调 probe 压缩 MLP 参数时快速看效果 (秒级跑完)
+    # ====================================================================
+    if bilinear_only:
+        print("\n[bilinear-only] 跳过 SLSQP / 扩散 / Φ_p MLP, 只渲染 bilinear 对比")
+        naive_orig = reconstruct_naive_field(
+            res, probe_sh, grid_n, margin, scene.size, omega
+        )
+        mse_orig = float(np.mean((naive_orig - gt_field) ** 2))
+
+        comps: list[tuple[str, np.ndarray, dict | None]] = []
+        if probe_sh_comp_mlp is not None:
+            comps.append(("MLP", probe_sh_comp_mlp, info_mlp))
+        if probe_sh_comp_mbd is not None:
+            comps.append(("MBD", probe_sh_comp_mbd, info_mbd))
+        if not comps:
+            comps.append(("—", probe_sh.copy(), None))
+
+        naive_comps: dict[str, np.ndarray] = {}
+        for name, sh_c, _info in comps:
+            naive_comps[name] = reconstruct_naive_field(
+                res, sh_c, grid_n, margin, scene.size, omega,
+            )
+            mse_c = float(np.mean((naive_comps[name] - gt_field) ** 2))
+            rmse_d = float(np.sqrt(np.mean(
+                (naive_comps[name] - naive_orig) ** 2
+            )))
+            print(
+                f"  Bilinear·{name} vs GT MSE={mse_c:.4f}  "
+                f"vs raw RMSE={rmse_d:.4f}"
+            )
+
+        n_cols = 2 + len(comps) * 2
+        fig_bo, axb = plt.subplots(1, n_cols, figsize=(4.5 * n_cols, 4.5))
+        if n_cols == 1:
+            axb = [axb]
+        vmax_show = float(max(
+            gt_field.max(), naive_orig.max(),
+            *(v.max() for v in naive_comps.values()), 1e-8,
+        ))
+
+        def _decorate_ax(ax_i, data, title, cmap, vmin, vmax):
+            im = ax_i.imshow(
+                data, origin="lower", extent=[0, 1, 0, 1],
+                cmap=cmap, vmin=vmin, vmax=vmax, aspect="equal",
+            )
+            ax_i.set_title(title, fontsize=9)
+            for w in scene.walls or []:
+                ax_i.plot([w.x0, w.x0], [w.y0, w.y1],
+                          color="#00FFFF", lw=1.5, alpha=0.9)
+            for pp in probe_pos:
+                ax_i.plot(pp[0], pp[1], "wo", ms=2.5, mec="k", mew=0.3)
+            for lt in scene.lights:
+                ax_i.plot(lt.pos[0], lt.pos[1],
+                          marker="x", color="lime", ms=4, mew=1.0)
+            plt.colorbar(im, ax=ax_i, fraction=0.046)
+
+        col = 0
+        _decorate_ax(axb[col], gt_field, "Ground Truth", "inferno", 0, vmax_show)
+        col += 1
+        _decorate_ax(
+            axb[col], naive_orig,
+            L(f"Bilinear·原始 (MSE={mse_orig:.4f})",
+              f"Bilinear·raw (MSE={mse_orig:.4f})"),
+            "inferno", 0, vmax_show,
+        )
+        col += 1
+        for name, _sh_c, info in comps:
+            nc = naive_comps[name]
+            mse_c = float(np.mean((nc - gt_field) ** 2))
+            diff = nc - naive_orig
+            rmse_d = float(np.sqrt(np.mean(diff ** 2)))
+            ratio_s = f" {info['ratio']:.1f}×" if info else ""
+            _decorate_ax(
+                axb[col], nc,
+                L(f"Bilinear·{name}{ratio_s} (MSE={mse_c:.4f})",
+                  f"Bilinear·{name}{ratio_s} (MSE={mse_c:.4f})"),
+                "inferno", 0, vmax_show,
+            )
+            col += 1
+            dvm = float(np.max(np.abs(diff))) or 1e-3
+            _decorate_ax(
+                axb[col], diff,
+                L(f"Diff·{name} RMSE={rmse_d:.4f}",
+                  f"Diff·{name} RMSE={rmse_d:.4f}"),
+                "bwr", -dvm, dvm,
+            )
+            col += 1
+
+        parts = [f"grid={grid_n}×{grid_n} ({grid_n*grid_n} probes)"]
+        if info_mlp:
+            parts.append(
+                f"MLP {info_mlp['params']}p/{info_mlp['ratio']:.1f}×/"
+                f"RMSE={info_mlp['rmse']:.4f}"
+            )
+        if info_mbd:
+            parts.append(
+                f"MBD {info_mbd['params']}p/{info_mbd['ratio']:.1f}×/"
+                f"RMSE={info_mbd['rmse']:.4f}"
+            )
+        fig_bo.suptitle("Bilinear-only · " + "  |  ".join(parts), fontsize=10)
+        fig_bo.tight_layout(rect=[0, 0, 1, 0.94])
+
+        out_dir = os.path.dirname(os.path.abspath(__file__))
+        out_bo = os.path.join(out_dir, "result_bilinear_only.png")
+        fig_bo.savefig(out_bo, dpi=150)
+        print(f"已保存: {out_bo}")
+        backend = matplotlib.get_backend().lower()
+        if backend == "agg":
+            plt.close(fig_bo)
+        else:
+            plt.show()  # 弹窗显示, 关窗后退出
+        return
+
     # 训练采样点（粗网格）
     # Halton 低差异序列：方差远低于纯均匀采样，覆盖更均匀
     halton = halton_2d(num_samples, rng=rng)
@@ -1288,15 +1905,25 @@ def run_demo(
     gt_samples = scene.radiance_batch(sample_xy, omega)
 
     print(f"训练采样点: {len(sample_xy)}, probe 数: {len(probe_pos)}")
-    opt_weights = optimize_weights_bruteforce(
-        sample_xy,
-        gt_samples,
-        probe_sh,
-        omega,
-        grid_n=grid_n,
-        margin=margin,
-        size=scene.size,
-    )
+    if skip_slsqp:
+        # 跳过 SLSQP 优化 (per-sample minimize 比较慢)。
+        # 用 trilinear/visibility 初始化的权重 (后面 diff_weights 会再算一次)
+        # 作为占位, 让下游的 reconstruct_opt_field / 可视化不至于崩。
+        # MSE 指标里 SLSQP 那一项不再有意义。
+        opt_weights = np.zeros(
+            (len(sample_xy), probe_pos.shape[0]), dtype=np.float64
+        )
+        print("[skip] 跳过 SLSQP 优化, opt_weights 用零占位")
+    else:
+        opt_weights = optimize_weights_bruteforce(
+            sample_xy,
+            gt_samples,
+            probe_sh,
+            omega,
+            grid_n=grid_n,
+            margin=margin,
+            size=scene.size,
+        )
 
     xs = np.linspace(0, scene.size, res)
     ys = np.linspace(0, scene.size, res)
@@ -1350,12 +1977,14 @@ def run_demo(
     mlp_hidden, mlp_layers, mlp_freqs = 8, 2, 3
     # MLP 监督目标 = step 0 (trilinear + visibility), 无扩散
     mlp_target_weights = diff_weights
+    print(f"  [Φ_p MLP] hidden={mlp_hidden} layers={mlp_layers} "
+          f"freqs={mlp_freqs} steps={mlp_steps}")
     mlps = train_per_probe_mlps(
         probe_pos, sample_xy, mlp_target_weights,
         hidden=mlp_hidden, n_hidden=mlp_layers,
         n_freqs=mlp_freqs, fourier_sigma=3.5,
         weight_decay=1e-4,
-        steps=4000, lr=0.02,
+        steps=mlp_steps, lr=0.02,
         probe_masks=probe_masks,
         smooth_k=0,
     )
@@ -1380,6 +2009,63 @@ def run_demo(
             for p in range(W_mlp.shape[-1])
         )
     )
+
+    # ====================================================================
+    # 渲染分辨率: 把所有"依赖 res 的栅格化"集中到一个闭包里, 方便 UI 滑块
+    # 实时切换分辨率而无需重新做 probe 烘焙 / SLSQP / MLP 训练。
+    # ====================================================================
+    n_probes = probe_pos.shape[0]
+
+    def _render_all(r: int, sh: np.ndarray | None = None) -> dict:
+        """在分辨率 r×r 下重栅格化所有可视化场。训练数据不变。
+
+        sh: 传入的 probe SH 数组 (P, D)。None 时用闭包里 probe_sh (原始)。
+            想看"用压缩后 SH 渲染长什么样"时传 probe_sh_comp。
+        """
+        if sh is None:
+            sh = probe_sh
+        xs_r = np.linspace(0, scene.size, r)
+        ys_r = np.linspace(0, scene.size, r)
+        gt = ground_truth_field(scene, r, omega)
+        naive = reconstruct_naive_field(
+            r, sh, grid_n, margin, scene.size, omega
+        )
+        opt = reconstruct_opt_field(
+            r, sample_xy, opt_weights, sh, omega, scene.size, k=4
+        )
+        diff = reconstruct_opt_field(
+            r, sample_xy, diff_weights, sh, omega, scene.size, k=4
+        )
+        mlp, w_mlp = reconstruct_mlp_field(
+            r, probe_pos, sh, mlps, omega, scene.size,
+            mode="absolute", normalize=True, support_half=half_box,
+        )
+        x_grid, y_grid = np.meshgrid(xs_r, ys_r)
+        p_grid = np.stack([x_grid.ravel(), y_grid.ravel()], axis=1)
+        opt_w = kidw_interpolate_weights(
+            p_grid, sample_xy, mlp_target_weights, k=4
+        ).reshape(r, r, n_probes)
+        return dict(
+            xs=xs_r, ys=ys_r,
+            gt_field=gt, naive_field=naive, opt_field=opt,
+            diff_field=diff, mlp_field=mlp, W_mlp=w_mlp,
+            opt_W_field=opt_w,
+        )
+
+    state: dict = {
+        "r": res,
+        "xs": xs, "ys": ys,
+        "gt_field": gt_field, "naive_field": naive_field,
+        "opt_field": opt_field, "diff_field": diff_field,
+        "mlp_field": mlp_field, "W_mlp": W_mlp,
+        "opt_W_field": None,  # 下方计算 opt_W_field 后填入
+    }
+
+    # 用压缩 SH 跑一份并行结果, 仅用于 fig3 对比 (不影响 fig1/fig2)。
+    state_comp: dict | None = None
+    if probe_sh_comp is not None:
+        state_comp = _render_all(res, sh=probe_sh_comp)
+        state_comp["r"] = res
 
     fig, axes = plt.subplots(2, 3, figsize=(16, 10))
 
@@ -1457,13 +2143,14 @@ def run_demo(
     #   (1,0) Optimized   (1,1) Err Bilinear (1,2) Err MLP
     # 改用"理论权重 (step 0 = trilinear × visibility, 无 MLP)"作为目标
     # 这是 PPT 风格 W 函数 + probe SH 直接渲染的上限, MLP 学到的就是它
-    imshow(axes[0, 0], diff_field,
-           L("理论权重 (step 0, 无扩散)",
-             "Theoretical W (step 0, no diffusion)"),
-           0, vmax, gamma=0.5)
-    imshow(axes[0, 1], naive_field, L("双线性 (易漏光)", "Bilinear (leak)"),
-           0, vmax, gamma=0.5)
-    imshow(
+    im_diff = imshow(axes[0, 0], diff_field,
+                     L("理论权重 (step 0, 无扩散)",
+                       "Theoretical W (step 0, no diffusion)"),
+                     0, vmax, gamma=0.5)
+    im_naive = imshow(axes[0, 1], naive_field,
+                      L("双线性 (易漏光)", "Bilinear (leak)"),
+                      0, vmax, gamma=0.5)
+    im_mlp = imshow(
         axes[0, 2], mlp_field,
         L(
             f"MLP Φ_p ({mlp_hidden}-wide, {mlp_layers} 隐层, "
@@ -1473,12 +2160,12 @@ def run_demo(
         ),
         0, vmax, gamma=0.5,
     )
-    imshow(axes[1, 0], opt_field,
-           L("优化权重 Φ_p (理论下限)", "Optimized Φ_p (lower bound)"),
-           0, vmax, gamma=0.5)
+    im_opt = imshow(axes[1, 0], opt_field,
+                    L("优化权重 Φ_p (理论下限)",
+                      "Optimized Φ_p (lower bound)"),
+                    0, vmax, gamma=0.5)
 
     # 每 probe 的训练子集着色显示 (默认全部隐藏, 由按钮控制)
-    n_probes = probe_pos.shape[0]
     probe_colors = plt.cm.tab10(np.arange(n_probes) % 10)
     probe_sample_artists: list = []
     probe_highlight_artists: list = []
@@ -1516,42 +2203,61 @@ def run_demo(
             np.abs(np.r_[err_naive.ravel(), err_mlp.ravel()]), 99,
         )
     )
-    imshow(axes[1, 1], err_naive, L("误差: 双线性", "Err: Bilinear"),
-           -err_max, err_max)
-    imshow(axes[1, 2], err_mlp, L("误差: MLP", "Err: MLP"),
-           -err_max, err_max)
+    im_err_naive = imshow(axes[1, 1], err_naive,
+                          L("误差: 双线性", "Err: Bilinear"),
+                          -err_max, err_max)
+    im_err_mlp = imshow(axes[1, 2], err_mlp,
+                        L("误差: MLP", "Err: MLP"),
+                        -err_max, err_max)
 
-    # 信息汇总放到 fig 标题
-    fig.suptitle(
-        L(
-            f"NLG 2D demo  |  probe {n_probes} 个  |  MLP {arch_str}  |  "
-            f"MSE: 双线性={mse_naive:.4f}  SLSQP={mse_opt:.4f}  "
-            f"无扩散(step0)={mse_diff:.4f}  MLP={mse_mlp:.4f}",
-            f"NLG 2D demo  |  {n_probes} probes  |  MLP {arch_str}  |  "
-            f"MSE: bilinear={mse_naive:.4f}  SLSQP={mse_opt:.4f}  "
-            f"no-diffusion(step0)={mse_diff:.4f}  MLP={mse_mlp:.4f}",
-        ),
+    def _format_suptitle(r: int, mn: float, mo: float,
+                         md: float, mm: float) -> str:
+        tags: list[str] = []
+        if probe_sh_compress_info.get("mlp"):
+            m = probe_sh_compress_info["mlp"]
+            tags.append(f"MLP {m['params']}p×{m['ratio']:.1f}×")
+        if probe_sh_compress_info.get("mbd"):
+            b = probe_sh_compress_info["mbd"]
+            tags.append(f"MBD {b['params']}p×{b['ratio']:.1f}×")
+        tag_cn = tag_en = ("  | SH: " + " ".join(tags)) if tags else ""
+        return L(
+            f"NLG 2D demo  |  render res {r}×{r}  |  probe {n_probes} 个  |  "
+            f"MLP {arch_str}  |  "
+            f"MSE: 双线性={mn:.4f}  SLSQP={mo:.4f}  "
+            f"无扩散(step0)={md:.4f}  MLP={mm:.4f}" + tag_cn,
+            f"NLG 2D demo  |  render res {r}×{r}  |  {n_probes} probes  |  "
+            f"MLP {arch_str}  |  "
+            f"MSE: bilinear={mn:.4f}  SLSQP={mo:.4f}  "
+            f"no-diffusion(step0)={md:.4f}  MLP={mm:.4f}" + tag_en,
+        )
+
+    suptitle_artist = fig.suptitle(
+        _format_suptitle(res, mse_naive, mse_opt, mse_diff, mse_mlp),
         fontsize=12, y=0.995,
     )
+    # 底部预留区域给 profile + 滑块
     fig.subplots_adjust(
-        left=0.04, right=0.98, top=0.93, bottom=0.18,
+        left=0.04, right=0.98, top=0.93, bottom=0.22,
         wspace=0.20, hspace=0.30,
     )
 
     y_cut = 0.5
     j_cut = int(np.argmin(np.abs(ys - y_cut)))
-    axes_profile = fig.add_axes([0.08, 0.02, 0.84, 0.12])
-    axes_profile.plot(xs, gt_field[j_cut], "k-", label="GT", lw=2)
-    axes_profile.plot(xs, naive_field[j_cut], "r--", label=L("双线性", "Bilinear"))
-    axes_profile.plot(xs, opt_field[j_cut], "g-", label=L("优化权重", "Optimized"))
-    axes_profile.plot(xs, mlp_field[j_cut], "b-", label=L("MLP", "MLP"))
+    axes_profile = fig.add_axes([0.08, 0.10, 0.84, 0.10])
+    (line_gt,) = axes_profile.plot(xs, gt_field[j_cut], "k-",
+                                   label="GT", lw=2)
+    (line_naive,) = axes_profile.plot(xs, naive_field[j_cut], "r--",
+                                      label=L("双线性", "Bilinear"))
+    (line_opt,) = axes_profile.plot(xs, opt_field[j_cut], "g-",
+                                    label=L("优化权重", "Optimized"))
+    (line_mlp,) = axes_profile.plot(xs, mlp_field[j_cut], "b-",
+                                    label=L("MLP", "MLP"))
     for w in scene.walls or []:
         axes_profile.axvline(w.x0, color="cyan", alpha=0.5)
     axes_profile.set_xlabel("x @ y=0.5")
     axes_profile.legend(loc="upper right", ncol=4, fontsize=8)
     axes_profile.grid(True, alpha=0.3)
-
-    plt.tight_layout(rect=[0, 0.08, 1, 0.94])
+    axes_profile.set_xlim(0, scene.size)
 
     # 训练采样点 debug 开关 (三态: 仅Φ_p / 全部 / 隐藏)
     from matplotlib.widgets import Button
@@ -1629,6 +2335,7 @@ def run_demo(
     opt_W_field = kidw_interpolate_weights(
         P_dbg, sample_xy, mlp_target_weights, k=4
     ).reshape(res, res, n_probes)
+    state["opt_W_field"] = opt_W_field
     print(
         f"  opt_W_field shape: {opt_W_field.shape}, "
         f"range: [{opt_W_field.min():.3f}, {opt_W_field.max():.3f}]"
@@ -1668,23 +2375,26 @@ def run_demo(
     probe_idx = [0]
 
     def _draw_probe(p: int) -> None:
+        # 永远从 state 读, 这样滑块改 render res 后 fig2 也同步刷新
+        opt_W_cur = state["opt_W_field"]
+        W_mlp_cur = state["W_mlp"]
         for a in ax_dbg:
             a.clear()
         ax_dbg[0].imshow(
-            opt_W_field[..., p], origin="lower", extent=[0, 1, 0, 1],
+            opt_W_cur[..., p], origin="lower", extent=[0, 1, 0, 1],
             cmap="viridis", vmin=0.0, vmax=1.0, aspect="equal",
         )
         ax_dbg[0].set_title(
             L(f"GT 权重 W_{p}(x) (IDW)", f"GT W_{p}(x) (IDW)")
         )
         ax_dbg[1].imshow(
-            W_mlp[..., p], origin="lower", extent=[0, 1, 0, 1],
+            W_mlp_cur[..., p], origin="lower", extent=[0, 1, 0, 1],
             cmap="viridis", vmin=0.0, vmax=1.0, aspect="equal",
         )
         ax_dbg[1].set_title(
             L(f"MLP 权重 W_{p}(x)", f"MLP W_{p}(x)")
         )
-        diff = W_mlp[..., p] - opt_W_field[..., p]
+        diff = W_mlp_cur[..., p] - opt_W_cur[..., p]
         vm = float(np.max(np.abs(diff))) or 0.1
         ax_dbg[2].imshow(
             diff, origin="lower", extent=[0, 1, 0, 1],
@@ -1725,30 +2435,378 @@ def run_demo(
     btn_next.on_clicked(_on_next)
     _draw_probe(0)
 
-    out = "/Users/haiaimi/Dev_repo/AI_Learning/neural_lightgrid_2d/result.png"
-    out_dbg = "/Users/haiaimi/Dev_repo/AI_Learning/neural_lightgrid_2d/result_probe.png"
+    # ====================================================================
+    # fig3: probe SH 压缩对比 (仅当 --probe-compress mlp 开启)
+    # 2 行 × 3 列:
+    #   行 0: Bilinear (原始 SH) | Bilinear (压缩 SH) | Diff
+    #   行 1: MLP Φ_p (原始 SH)   | MLP Φ_p (压缩 SH)  | Diff
+    # 主图 (fig1) 一直用原始 SH; fig3 专门看压缩造成的误差。
+    # ====================================================================
+    fig3 = None
+    im_cmp = {}  # 保存 imshow 句柄, 用于 slider 重渲
+
+    def _build_compress_fig() -> None:
+        """构造 fig3 (压缩对比). 假设 state_comp 已经计算好。"""
+        nonlocal fig3
+        assert state_comp is not None
+        fig3 = plt.figure(figsize=(15, 9))
+        mlp_info = probe_sh_compress_info.get("mlp", {})
+        fig3.suptitle(
+            L(
+                f"Probe SH 压缩对比 (MLP)  |  原始 SH = {probe_sh.shape[0]}×"
+                f"{probe_sh.shape[1]} floats ({mlp_info.get('orig_bytes', 0)} B)"
+                f"  |  MLP = {mlp_info.get('params', 0)} params "
+                f"({mlp_info.get('stored_bytes', 0)} B)"
+                f"  |  压缩比 {mlp_info.get('ratio', 0):.2f}×",
+                f"Probe SH compression (MLP)  |  raw = {probe_sh.shape[0]}×"
+                f"{probe_sh.shape[1]} floats ({mlp_info.get('orig_bytes', 0)} B)"
+                f"  |  MLP = {mlp_info.get('params', 0)} params "
+                f"({mlp_info.get('stored_bytes', 0)} B)"
+                f"  |  ratio {mlp_info.get('ratio', 0):.2f}x",
+            ),
+            fontsize=11,
+        )
+        ax_cmp = fig3.subplots(2, 3)
+
+        v_vmax = float(max(state["gt_field"].max(), 1e-8))
+
+        # 行 0: bilinear
+        im_cmp["naive_orig"] = ax_cmp[0, 0].imshow(
+            state["naive_field"], origin="lower", extent=[0, 1, 0, 1],
+            cmap="inferno", vmin=0, vmax=v_vmax, aspect="equal",
+        )
+        ax_cmp[0, 0].set_title(L("双线性 (原始 SH)", "Bilinear (raw SH)"))
+        im_cmp["naive_comp"] = ax_cmp[0, 1].imshow(
+            state_comp["naive_field"], origin="lower", extent=[0, 1, 0, 1],
+            cmap="inferno", vmin=0, vmax=v_vmax, aspect="equal",
+        )
+        ax_cmp[0, 1].set_title(L("双线性 (压缩 SH)", "Bilinear (compressed SH)"))
+        diff_naive = state_comp["naive_field"] - state["naive_field"]
+        nvm = float(np.max(np.abs(diff_naive))) or 1e-3
+        im_cmp["naive_diff"] = ax_cmp[0, 2].imshow(
+            diff_naive, origin="lower", extent=[0, 1, 0, 1],
+            cmap="bwr", vmin=-nvm, vmax=nvm, aspect="equal",
+        )
+        ax_cmp[0, 2].set_title(
+            L(f"差 (压缩 − 原始)  RMSE={np.sqrt(np.mean(diff_naive**2)):.4f}",
+              f"diff (comp − raw)  RMSE={np.sqrt(np.mean(diff_naive**2)):.4f}")
+        )
+
+        # 行 1: MLP Φ_p
+        im_cmp["mlp_orig"] = ax_cmp[1, 0].imshow(
+            state["mlp_field"], origin="lower", extent=[0, 1, 0, 1],
+            cmap="inferno", vmin=0, vmax=v_vmax, aspect="equal",
+        )
+        ax_cmp[1, 0].set_title(L("MLP Φ_p (原始 SH)", "MLP Φ_p (raw SH)"))
+        im_cmp["mlp_comp"] = ax_cmp[1, 1].imshow(
+            state_comp["mlp_field"], origin="lower", extent=[0, 1, 0, 1],
+            cmap="inferno", vmin=0, vmax=v_vmax, aspect="equal",
+        )
+        ax_cmp[1, 1].set_title(
+            L("MLP Φ_p (压缩 SH)", "MLP Φ_p (compressed SH)")
+        )
+        diff_mlp = state_comp["mlp_field"] - state["mlp_field"]
+        mvm = float(np.max(np.abs(diff_mlp))) or 1e-3
+        im_cmp["mlp_diff"] = ax_cmp[1, 2].imshow(
+            diff_mlp, origin="lower", extent=[0, 1, 0, 1],
+            cmap="bwr", vmin=-mvm, vmax=mvm, aspect="equal",
+        )
+        im_cmp["mlp_diff_ax"] = ax_cmp[1, 2]
+        im_cmp["naive_diff_ax"] = ax_cmp[0, 2]
+        ax_cmp[1, 2].set_title(
+            L(f"差 (压缩 − 原始)  RMSE={np.sqrt(np.mean(diff_mlp**2)):.4f}",
+              f"diff (comp − raw)  RMSE={np.sqrt(np.mean(diff_mlp**2)):.4f}")
+        )
+
+        # 标注墙 + probe + 光源 (跟 fig1 风格一致, 但简化版)
+        for ax_row in ax_cmp:
+            for a in ax_row:
+                for w in scene.walls or []:
+                    a.plot([w.x0, w.x0], [w.y0, w.y1],
+                           color="#00FFFF", lw=2.0, alpha=0.9)
+                for pp in probe_pos:
+                    a.plot(pp[0], pp[1], "wo", ms=2.5, mec="k", mew=0.3)
+                for lt in scene.lights:
+                    a.plot(lt.pos[0], lt.pos[1],
+                           marker="x", color="lime", ms=4, mew=1.0)
+                a.set_xlim(0, scene.size)
+                a.set_ylim(0, scene.size)
+
+        for ax_row in ax_cmp:
+            for a in ax_row[:2]:
+                plt.colorbar(a.images[0], ax=a, fraction=0.046)
+            plt.colorbar(ax_row[2].images[0], ax=ax_row[2], fraction=0.046)
+
+        fig3.tight_layout(rect=[0, 0, 1, 0.95])
+
+    if state_comp is not None:
+        _build_compress_fig()
+
+    # ====================================================================
+    # 渲染分辨率滑块 (主窗口底部): 拖动改变 res, 鼠标松开时触发重栅格化。
+    # 训练数据/权重不变, 只重算 5 个可视化场 + opt_W_field + 1D profile +
+    # 误差图 + suptitle MSE, 并同步刷新 fig2 (逐 probe W 对比)。
+    # ====================================================================
+    from matplotlib.widgets import Slider as _Slider
+
+    slider_ax = fig.add_axes([0.20, 0.025, 0.50, 0.025])
+    slider_res = _Slider(
+        ax=slider_ax,
+        label=L("渲染分辨率", "Render res"),
+        valmin=RENDER_RES_MIN, valmax=RENDER_RES_MAX,
+        valinit=res, valstep=RENDER_RES_STEP,
+        valfmt="%d",
+    )
+    status_ax = fig.add_axes([0.72, 0.025, 0.22, 0.025])
+    status_ax.axis("off")
+    status_text = status_ax.text(
+        0.0, 0.5,
+        L(f"当前 {res}×{res} (松开鼠标重渲染)",
+          f"current {res}×{res} (release mouse to re-render)"),
+        va="center", ha="left", fontsize=9,
+    )
+
+    def _apply_res(new_r: int) -> None:
+        new_r = int(round(new_r / RENDER_RES_STEP) * RENDER_RES_STEP)
+        new_r = max(RENDER_RES_MIN, min(RENDER_RES_MAX, new_r))
+        if new_r == state["r"]:
+            return
+        print(f"  [render] 重栅格化 res={new_r} ...", flush=True)
+        status_text.set_text(
+            L(f"渲染中 {new_r}×{new_r} ...", f"rendering {new_r}×{new_r} ...")
+        )
+        fig.canvas.draw_idle()
+        fields = _render_all(new_r)
+        state.update(fields)
+        state["r"] = new_r
+
+        im_diff.set_data(fields["diff_field"])
+        im_naive.set_data(fields["naive_field"])
+        im_mlp.set_data(fields["mlp_field"])
+        im_opt.set_data(fields["opt_field"])
+        gt_new = fields["gt_field"]
+        im_err_naive.set_data(fields["naive_field"] - gt_new)
+        im_err_mlp.set_data(fields["mlp_field"] - gt_new)
+
+        j_cut_new = int(np.argmin(np.abs(fields["ys"] - y_cut)))
+        line_gt.set_data(fields["xs"], gt_new[j_cut_new])
+        line_naive.set_data(fields["xs"], fields["naive_field"][j_cut_new])
+        line_opt.set_data(fields["xs"], fields["opt_field"][j_cut_new])
+        line_mlp.set_data(fields["xs"], fields["mlp_field"][j_cut_new])
+        axes_profile.relim()
+        axes_profile.autoscale_view(scalex=False, scaley=True)
+
+        mn = float(np.mean((fields["naive_field"] - gt_new) ** 2))
+        mo = float(np.mean((fields["opt_field"] - gt_new) ** 2))
+        md = float(np.mean((fields["diff_field"] - gt_new) ** 2))
+        mm = float(np.mean((fields["mlp_field"] - gt_new) ** 2))
+        suptitle_artist.set_text(_format_suptitle(new_r, mn, mo, md, mm))
+
+        _draw_probe(probe_idx[0])
+
+        # 同步 fig3 (probe SH 压缩对比), 如果开启了压缩
+        if state_comp is not None and fig3 is not None:
+            fields_c = _render_all(new_r, sh=probe_sh_comp)
+            state_comp.update(fields_c)
+            state_comp["r"] = new_r
+            im_cmp["naive_orig"].set_data(fields["naive_field"])
+            im_cmp["naive_comp"].set_data(fields_c["naive_field"])
+            diff_naive_new = fields_c["naive_field"] - fields["naive_field"]
+            nvm = float(np.max(np.abs(diff_naive_new))) or 1e-3
+            im_cmp["naive_diff"].set_data(diff_naive_new)
+            im_cmp["naive_diff"].set_clim(-nvm, nvm)
+            im_cmp["naive_diff_ax"].set_title(
+                L(
+                    f"差 (压缩 − 原始)  "
+                    f"RMSE={np.sqrt(np.mean(diff_naive_new**2)):.4f}",
+                    f"diff (comp − raw)  "
+                    f"RMSE={np.sqrt(np.mean(diff_naive_new**2)):.4f}",
+                )
+            )
+            im_cmp["mlp_orig"].set_data(fields["mlp_field"])
+            im_cmp["mlp_comp"].set_data(fields_c["mlp_field"])
+            diff_mlp_new = fields_c["mlp_field"] - fields["mlp_field"]
+            mvm = float(np.max(np.abs(diff_mlp_new))) or 1e-3
+            im_cmp["mlp_diff"].set_data(diff_mlp_new)
+            im_cmp["mlp_diff"].set_clim(-mvm, mvm)
+            im_cmp["mlp_diff_ax"].set_title(
+                L(
+                    f"差 (压缩 − 原始)  "
+                    f"RMSE={np.sqrt(np.mean(diff_mlp_new**2)):.4f}",
+                    f"diff (comp − raw)  "
+                    f"RMSE={np.sqrt(np.mean(diff_mlp_new**2)):.4f}",
+                )
+            )
+            fig3.canvas.draw_idle()
+
+        status_text.set_text(
+            L(f"当前 {new_r}×{new_r} (松开鼠标重渲染)",
+              f"current {new_r}×{new_r} (release mouse to re-render)")
+        )
+        fig.canvas.draw_idle()
+        print(
+            f"  [render] 完成 res={new_r}  "
+            f"MSE: bilinear={mn:.4f} SLSQP={mo:.4f} "
+            f"step0={md:.4f} MLP={mm:.4f}",
+            flush=True,
+        )
+
+    def _on_slider_release(event):
+        # 仅在滑块轴上松开鼠标时触发重渲, 避免拖动过程中频繁卡顿
+        if event.inaxes is not slider_ax:
+            return
+        _apply_res(int(slider_res.val))
+
+    fig.canvas.mpl_connect("button_release_event", _on_slider_release)
+
+    out_dir = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.join(out_dir, "result.png")
+    out_dbg = os.path.join(out_dir, "result_probe.png")
+    out_cmp = os.path.join(out_dir, "result_compress.png")
     backend = matplotlib.get_backend().lower()
+    saved_files = [out, out_dbg]
+    if fig3 is not None:
+        saved_files.append(out_cmp)
     if backend == "agg":
         fig.savefig(out, dpi=150)
         fig2.savefig(out_dbg, dpi=150)
-        print(f"无可用窗口 backend，已保存图片: {out}, {out_dbg}")
+        if fig3 is not None:
+            fig3.savefig(out_cmp, dpi=150)
+        print(
+            "无可用窗口 backend，已保存图片: " + ", ".join(saved_files)
+        )
     else:
         fig.savefig(out, dpi=150)
         fig2.savefig(out_dbg, dpi=150)
-        print(f"已保存: {out} / {out_dbg}（关窗退出）")
+        if fig3 is not None:
+            fig3.savefig(out_cmp, dpi=150)
+        print(
+            "已保存: " + " / ".join(saved_files) + "（关窗退出）"
+        )
         plt.show()
+
+
+RENDER_RES_MIN = 64
+RENDER_RES_MAX = 512
+RENDER_RES_STEP = 16
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="2D NLG 漏光对比")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--res", type=int, default=120, help="可视化分辨率")
+    parser.add_argument(
+        "--res", type=int, default=256,
+        help=(
+            "渲染分辨率 (栅格化 GT / Bilinear / Optimized / MLP / W_mlp "
+            "等可视化场, 仅影响显示, 不影响 probe 烘焙 / SLSQP / MLP 训练; "
+            f"可在主窗口底部滑块实时调整, 范围 [{RENDER_RES_MIN}, "
+            f"{RENDER_RES_MAX}], 步长 {RENDER_RES_STEP})"
+        ),
+    )
     parser.add_argument(
         "--num-samples", type=int, default=8000,
         help="随机训练采样点数量",
     )
+    parser.add_argument(
+        "--grid-n", type=int, default=8,
+        help="probe 网格边数 (probe 总数 = grid_n²)",
+    )
+    parser.add_argument(
+        "--probe-compress", choices=["none", "mlp", "mbd", "both"], default="none",
+        help=(
+            "probe SH 压缩方案: 'none' 原始 SH; 'mlp' 神经网络; "
+            "'mbd' Moving Basis Decomposition (brick 内 SVD 局部基); "
+            "'both' 同时跑 MLP 和 MBD 做对比"
+        ),
+    )
+    parser.add_argument(
+        "--probe-mlp-hidden", type=int, default=16,
+        help="probe SH 压缩 MLP 的隐藏层宽度",
+    )
+    parser.add_argument(
+        "--probe-mlp-layers", type=int, default=2,
+        help="probe SH 压缩 MLP 的隐藏层数",
+    )
+    parser.add_argument(
+        "--probe-mlp-freqs", type=int, default=4,
+        help="probe SH 压缩 MLP 的 Fourier 编码频段数 (0 = 直接喂坐标)",
+    )
+    parser.add_argument(
+        "--probe-mlp-steps", type=int, default=4000,
+        help="probe SH 压缩 MLP 的训练步数",
+    )
+    parser.add_argument(
+        "--probe-mlp-optimizer", choices=["adam", "sgd"], default="adam",
+        help=(
+            "probe SH 压缩 MLP 的优化器: 'adam' (默认, 自适应 lr+动量, "
+            "约 5-10× SGD 速度); 'sgd' 用于对比 baseline"
+        ),
+    )
+    parser.add_argument(
+        "--no-probe-mlp-normalize", action="store_true",
+        help=(
+            "关闭 probe SH 压缩 MLP 的 per-channel 归一化 "
+            "(默认开启, 让各 SH 系数方差均衡)"
+        ),
+    )
+    parser.add_argument(
+        "--probe-mbd-rank", type=int, default=0,
+        help=(
+            "MBD 每个 brick 内保留的 SVD 基数量 K (0=自动, 按 99.9% 方差); "
+            "越小压缩比越高但误差越大"
+        ),
+    )
+    parser.add_argument(
+        "--probe-mbd-brick-n", type=int, default=4,
+        help="MBD brick 边长 (每 brick 含 brick_n² 个 probe, 在 brick 内 SVD 找基)",
+    )
+    parser.add_argument(
+        "--mlp-steps", type=int, default=4000,
+        help=(
+            "Φ_p 权重函数 per-probe MLP 训练步数 (主要耗时项, "
+            "测试时可调小如 500 / 1000 加速)"
+        ),
+    )
+    parser.add_argument(
+        "--skip-slsqp", action="store_true",
+        help=(
+            "跳过 SLSQP 逐点优化 (per-sample minimize 很慢); "
+            "开启时 SLSQP 面板为 0, 其它面板不受影响"
+        ),
+    )
+    parser.add_argument(
+        "--bilinear-only", action="store_true",
+        help=(
+            "极简模式: GT + 双线性(原始/MLP/MBD) + Diff 对比; "
+            "跳过 SLSQP/扩散/Φ_p MLP; 自动 --probe-compress both"
+        ),
+    )
     args = parser.parse_args()
-    run_demo(seed=args.seed, res=args.res, num_samples=args.num_samples)
+    r = max(RENDER_RES_MIN, min(RENDER_RES_MAX, int(args.res)))
+    r = int(round(r / RENDER_RES_STEP) * RENDER_RES_STEP)
+    if r != args.res:
+        print(
+            f"  [info] --res {args.res} 已对齐到滑块网格: {r} "
+            f"(范围 {RENDER_RES_MIN}-{RENDER_RES_MAX}, 步长 {RENDER_RES_STEP})"
+        )
+    run_demo(
+        seed=args.seed,
+        res=r,
+        num_samples=args.num_samples,
+        grid_n=args.grid_n,
+        probe_compress=args.probe_compress,
+        probe_mlp_hidden=args.probe_mlp_hidden,
+        probe_mlp_layers=args.probe_mlp_layers,
+        probe_mlp_freqs=args.probe_mlp_freqs,
+        probe_mlp_steps=args.probe_mlp_steps,
+        probe_mlp_optimizer=args.probe_mlp_optimizer,
+        probe_mlp_normalize=not args.no_probe_mlp_normalize,
+        probe_mbd_rank=args.probe_mbd_rank,
+        probe_mbd_brick_n=args.probe_mbd_brick_n,
+        mlp_steps=args.mlp_steps,
+        skip_slsqp=args.skip_slsqp,
+        bilinear_only=args.bilinear_only,
+    )
 
 
 if __name__ == "__main__":

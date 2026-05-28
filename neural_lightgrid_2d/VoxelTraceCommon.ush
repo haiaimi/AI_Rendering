@@ -1,0 +1,475 @@
+
+struct VoxelTracePackData
+{
+	uint3 voxel_as_coord_lod0;
+	uint3 voxel_as_coord_lod1;
+	float3 as_block_min;
+	float3 as_block_max;
+	float3 as_block_center;
+	uint3 voxel_coord;
+	uint need_expand; 
+	uint4 expand_state;
+	float3 intersect_pos;
+	uint hit_voxel;
+	uint num_step;
+	uint level_index;
+	half3 hit_val;
+	half hit_distance;
+	half hit_normal_dot;
+	uint voxel_in_block_size;
+	uint2 as_cache_data_lod0;
+	uint2 as_cache_data_lod1;
+	float3 hit_pos_ws;
+};
+
+float VoxelLength;
+float4 VoxelVolumeMin;
+int4 VoxelLogicStartCoord;
+int4 VoxelBrickVolumeSize;
+int MaxStepNum = 8;
+
+Texture3D<uint> HierarchicalVoxelAccelerationStructureLOD0;
+Texture3D<uint> HierarchicalVoxelAccelerationStructureLOD1;
+
+void VoxelTrace(float3 start_pos, float3 direction, out VoxelTracePackData trace_dir_data, uint AdditiveStep = 0)
+{
+	float3 sample_dir = direction;
+	float3 probe_pos_ws = start_pos;
+	float3 probe_pos = probe_pos_ws - VoxelVolumeMin.xyz;
+
+	float3 relative_pos_in_voxel_volume = probe_pos;
+	uint3 voxel_as_coord_local = 0;
+	uint3 voxel_as_coord_lod0 = max(int3(0,0,0), int3(probe_pos / (VoxelLength * BRICK_SIZE)));
+	voxel_as_coord_local = voxel_as_coord_lod0;
+	uint3 voxel_as_coord_lod1 = voxel_as_coord_lod0 >> 2;
+	voxel_as_coord_lod0 = (VoxelLogicStartCoord.xyz + voxel_as_coord_lod0) % VoxelBrickVolumeSize.xyz;
+
+	uint2 as_lod0 = 0;
+	uint2 as_lod1 = 0;
+	as_lod0[0] = HierarchicalVoxelAccelerationStructureLOD0.Load(uint4(voxel_as_coord_lod0.x * 2 + 0, voxel_as_coord_lod0.yz, 0));
+	as_lod0[1] = HierarchicalVoxelAccelerationStructureLOD0.Load(uint4(voxel_as_coord_lod0.x * 2 + 1, voxel_as_coord_lod0.yz, 0));
+	as_lod1[0] = HierarchicalVoxelAccelerationStructureLOD1.Load(uint4(voxel_as_coord_lod1.x * 2 + 0, voxel_as_coord_lod1.yz, 0));
+	as_lod1[1] = HierarchicalVoxelAccelerationStructureLOD1.Load(uint4(voxel_as_coord_lod1.x * 2 + 1, voxel_as_coord_lod1.yz, 0));
+
+	float3 cur_voxel_brick_min = VoxelLength * BRICK_SIZE * voxel_as_coord_local;
+	uint3 voxel_coord_in_brick = (probe_pos - cur_voxel_brick_min) / VoxelLength;
+	float3 as_block_min = cur_voxel_brick_min + voxel_coord_in_brick * VoxelLength;
+	uint voxel_index_in_block = GetIndexInBrickForASFromCoord(voxel_coord_in_brick);
+	
+	uint valid_block = as_lod0[voxel_index_in_block >> 5] & (1 << (voxel_index_in_block & 0x1f));
+
+	if(valid_block > 0)
+	{
+		uint block_id = voxel_index_in_block >> 5;
+		uint local_val[2] = {as_lod0.x, as_lod0.y};
+		local_val[block_id] = local_val[block_id] & (~(1 << (voxel_index_in_block & 0x1f)));
+		as_lod0 = uint2(local_val[0], local_val[1]);
+		valid_block = 0;
+	}
+
+	VoxelTracePackData trace_init_data;
+
+	trace_init_data.voxel_as_coord_lod0 = voxel_as_coord_local;
+	trace_init_data.voxel_as_coord_lod1 = voxel_as_coord_lod1;
+	trace_init_data.as_block_min = as_block_min;
+	trace_init_data.as_block_max = trace_init_data.as_block_min + VoxelLength;
+	trace_init_data.as_block_center = (trace_init_data.as_block_min + trace_init_data.as_block_max) * 0.5f;
+	trace_init_data.voxel_coord = voxel_as_coord_local * BRICK_SIZE + voxel_coord_in_brick;
+	trace_init_data.need_expand = 1;
+	trace_init_data.expand_state = 0;
+	trace_init_data.intersect_pos = relative_pos_in_voxel_volume;
+	trace_init_data.hit_pos_ws = relative_pos_in_voxel_volume + VoxelVolumeMin.xyz;
+	trace_init_data.hit_voxel = 0;
+	trace_init_data.num_step = 0;
+	trace_init_data.level_index = 0;
+	trace_init_data.hit_val = 0;
+	trace_init_data.hit_distance = 0.f;
+	trace_init_data.hit_normal_dot = 0.f;
+	trace_init_data.voxel_in_block_size = 1;
+	trace_init_data.as_cache_data_lod0 = as_lod0;
+	trace_init_data.as_cache_data_lod1 = as_lod1;
+
+	
+	uint sub_block_state_cache[8];
+	uint expand_bit_mask[5] = {uint(0xffffffff), uint(0xfffffffe), uint(0xfffffffc), uint(0xfffffff8), uint(0xfffffff0)};
+
+	float3 uvw = float3(trace_init_data.voxel_coord) / float3(VoxelBrickVolumeSize.xyz * BRICK_SIZE);
+
+	trace_dir_data = trace_init_data;
+
+	const uint max_as_level = MAX_TRACE_OCTREE_LEVEL;
+
+	while(trace_dir_data.hit_voxel == 0 && trace_dir_data.num_step < (MaxStepNum + AdditiveStep))
+	{
+		// try expand the block size, we can use this level if parent level of block is empty,
+		trace_dir_data.voxel_in_block_size = min(int(trace_dir_data.voxel_in_block_size << trace_dir_data.need_expand), int(1 << max_as_level));
+		trace_dir_data.level_index = min(int(trace_dir_data.level_index + trace_dir_data.need_expand), int(max_as_level));
+
+		uint2 as_data = 0;
+		uint3 sub_coord_in_block = 0;
+		if(trace_dir_data.level_index >= 2 && max_as_level > 2)
+		{
+			sub_coord_in_block = (trace_dir_data.voxel_coord >> 2) & 0x3;
+
+			uint3 as_lod1_coord = trace_dir_data.voxel_coord >> 4;
+			as_data = trace_dir_data.as_cache_data_lod1;
+			if(any(as_lod1_coord != trace_dir_data.voxel_as_coord_lod1))
+			{
+				// load new as data
+				trace_dir_data.as_cache_data_lod1[0] = HierarchicalVoxelAccelerationStructureLOD1.Load(uint4(as_lod1_coord.x * 2 + 0, as_lod1_coord.yz, 0));
+				trace_dir_data.as_cache_data_lod1[1] = HierarchicalVoxelAccelerationStructureLOD1.Load(uint4(as_lod1_coord.x * 2 + 1, as_lod1_coord.yz, 0));
+				as_data = trace_dir_data.as_cache_data_lod1;
+				trace_dir_data.voxel_as_coord_lod1 = as_lod1_coord;
+			}
+		}
+		else
+		{
+			sub_coord_in_block = trace_dir_data.voxel_coord & 0x3;
+
+			uint3 as_lod0_coord = trace_dir_data.voxel_coord >> 2;
+			as_data = trace_dir_data.as_cache_data_lod0;
+			if(any(as_lod0_coord != trace_dir_data.voxel_as_coord_lod0))
+			{
+				// load new as data
+				uint3 data_coord = (VoxelLogicStartCoord.xyz + as_lod0_coord) % VoxelBrickVolumeSize.xyz;
+				trace_dir_data.as_cache_data_lod0[0] = HierarchicalVoxelAccelerationStructureLOD0.Load(uint4(data_coord.x * 2 + 0, data_coord.yz, 0));
+				trace_dir_data.as_cache_data_lod0[1] = HierarchicalVoxelAccelerationStructureLOD0.Load(uint4(data_coord.x * 2 + 1, data_coord.yz, 0));
+				as_data = trace_dir_data.as_cache_data_lod0;
+				trace_dir_data.voxel_as_coord_lod0 = as_lod0_coord;
+			}
+		}
+
+		sub_block_state_cache[0] = (as_data[0] >> 0) & 0xff;  sub_block_state_cache[1] = (as_data[0] >> 8) & 0xff;
+		sub_block_state_cache[2] = (as_data[0] >> 16) & 0xff; sub_block_state_cache[3] = (as_data[0] >> 24) & 0xff;
+		sub_block_state_cache[4] = (as_data[1] >> 0) & 0xff;  sub_block_state_cache[5] = (as_data[1] >> 8) & 0xff;
+		sub_block_state_cache[6] = (as_data[1] >> 16) & 0xff; sub_block_state_cache[7] = (as_data[1] >> 24) & 0xff;		
+		
+		uint3 block0 = sub_coord_in_block >> 1;
+		uint index0 = (block0.y << 2) + (block0.z << 1) + block0.x;
+		uint3 block1 = sub_coord_in_block & 0x1;
+		uint index1 = (block1.y << 2) + (block1.z << 1) + block1.x;
+
+		valid_block = (trace_dir_data.level_index & 0x1) ? sub_block_state_cache[index0] : (sub_block_state_cache[index0] & (1 << index1));
+		if(trace_dir_data.level_index == max_as_level) valid_block = as_data[0] | as_data[1];
+
+		if(valid_block == 0)
+		{
+			// use parent level
+			trace_dir_data.voxel_coord &= uint3(expand_bit_mask[trace_dir_data.level_index].xxx);
+			trace_dir_data.need_expand = 1;
+		}
+		else
+		{
+			if(trace_dir_data.voxel_in_block_size == 1)
+			{
+				trace_dir_data.hit_voxel = 1;
+				// trace_dir_data.hit_distance = dot(float3(trace_init_data.voxel_coord.xyz * u_voxel_length) - relative_pos_in_voxel_volume + u_voxel_length * 0.5f, direction);
+				trace_dir_data.hit_pos_ws = start_pos + trace_dir_data.hit_distance * direction;
+			}
+			else
+			{
+				trace_dir_data.expand_state = uint4(trace_dir_data.voxel_coord >> trace_dir_data.level_index, trace_dir_data.voxel_in_block_size);
+				trace_dir_data.voxel_in_block_size >>= 1;
+				trace_dir_data.level_index -= 1;
+				
+				// trace to sub block
+				uint3 sub_block_coord = CustomSelectUint((trace_dir_data.intersect_pos - trace_dir_data.as_block_center) >= float3(0.f, 0.f, 0.f), uint3(1, 1, 1), uint3(0, 0, 0));
+				trace_dir_data.voxel_coord += sub_block_coord * trace_dir_data.voxel_in_block_size * (1 - trace_dir_data.need_expand);
+				trace_dir_data.need_expand = 0;
+			}
+		}
+
+		trace_dir_data.as_block_min = trace_dir_data.voxel_coord * VoxelLength;
+		trace_dir_data.as_block_max = trace_dir_data.as_block_min + trace_dir_data.voxel_in_block_size * VoxelLength;
+		trace_dir_data.as_block_center = (trace_dir_data.as_block_min + trace_dir_data.as_block_max) * 0.5f;
+
+		if(trace_dir_data.need_expand)
+		{
+			// trace to next block
+			float3 sub0 = (trace_dir_data.as_block_max - trace_dir_data.intersect_pos) / sample_dir;
+			float3 sub1 = (trace_dir_data.as_block_min - trace_dir_data.intersect_pos) / sample_dir;
+			float3 intersect_dist = clamp(max(sub0, sub1), float3(0.f, 0.f, 0.f), float3(100000.f, 100000.f, 100000.f));
+			
+			float distance = min(intersect_dist.x, min(intersect_dist.y, intersect_dist.z)) + 0.01f;
+			trace_dir_data.hit_distance += distance;
+			trace_dir_data.intersect_pos = trace_dir_data.intersect_pos + distance * sample_dir;
+			trace_dir_data.voxel_coord = trace_dir_data.intersect_pos / VoxelLength;
+			trace_dir_data.voxel_coord &= expand_bit_mask[trace_dir_data.level_index];
+			uint tmp_block_size = min(int(trace_dir_data.voxel_in_block_size << 1), 0x10);
+			if(all(trace_dir_data.expand_state == uint4(trace_dir_data.voxel_coord / tmp_block_size, tmp_block_size)))
+			{
+				// current parent block is not empty, so we do not need expand
+				trace_dir_data.need_expand = 0;
+			}
+
+			trace_dir_data.num_step++;	
+
+			trace_dir_data.as_block_min = trace_dir_data.voxel_coord * VoxelLength;
+			trace_dir_data.as_block_max = trace_dir_data.as_block_min + trace_dir_data.voxel_in_block_size * VoxelLength;
+			trace_dir_data.as_block_center = (trace_dir_data.as_block_min + trace_dir_data.as_block_max) * 0.5f;
+		}
+	}
+}
+
+
+// =====================================================================
+// VoxelTrace_Optimized
+//   API-compatible drop-in for VoxelTrace.
+//   Optimizations vs. original (no texture format change required):
+//     1. Pre-computed inv direction, eliminates 6 divisions per DDA step.
+//     2. Bit mask via shift (no expand_bit_mask LUT indirect load).
+//     3. Self-hit handled by epsilon-advance instead of bit-clear hack.
+//     4. LOD1 reload uses toroidal wrap (matches LOD0; fixes clipmap bug).
+//     5. as_block_min/max/center collapsed; cheap parent-center used at DESCEND.
+//     6. Slimmer working set => less register spill, higher GPU occupancy.
+//     7. Cache-coord initialized to ~0 so the first iteration always loads.
+//     8. Step distance scaled epsilon (instead of fixed 0.01 unit).
+// =====================================================================
+void VoxelTrace_Optimized(float3 start_pos, float3 direction, out VoxelTracePackData trace_dir_data, uint AdditiveStep = 0)
+{
+	const uint max_as_level = MAX_TRACE_OCTREE_LEVEL;
+	const float HIT_EPS = 1e-4f;
+
+	float3 sample_dir = direction;
+	float3 absDir = max(abs(sample_dir), float3(1e-6f, 1e-6f, 1e-6f));
+	float3 invDir = sign(sample_dir) / absDir;
+	int3   stepDir = int3(sign(sample_dir));
+
+	float3 origin_local = start_pos - VoxelVolumeMin.xyz;
+	float3 intersect_pos = origin_local + sample_dir * (0.5f * VoxelLength);
+	float  hit_distance = 0.5f * VoxelLength;
+
+	uint3 voxel_coord = uint3(max(int3(0, 0, 0), int3(intersect_pos / VoxelLength)));
+
+	uint  voxel_in_block_size = 1;
+	uint  level_index = 0;
+	uint  need_expand = 1;
+	uint  num_step = 0;
+	uint  hit_voxel = 0;
+	uint4 expand_state = uint4(0, 0, 0, 0);
+
+	uint2 as_lod0_cache = uint2(0, 0);
+	uint2 as_lod1_cache = uint2(0, 0);
+	uint3 cached_lod0_coord = uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
+	uint3 cached_lod1_coord = uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
+
+	float3 as_block_min = float3(voxel_coord) * VoxelLength;
+	float3 as_block_max = as_block_min + VoxelLength;
+	float3 as_block_center = as_block_min + 0.5f * VoxelLength;
+
+	[loop]
+	while (hit_voxel == 0 && num_step < (MaxStepNum + AdditiveStep))
+	{
+		// ---- ASCEND ----
+		voxel_in_block_size = min(voxel_in_block_size << need_expand, 1u << max_as_level);
+		level_index         = min(level_index + need_expand, max_as_level);
+
+		// ---- AS query with cache ----
+		uint2 as_data;
+		uint3 sub_coord_in_block;
+
+		if (level_index >= 2 && max_as_level > 2)
+		{
+			sub_coord_in_block = (voxel_coord >> 2) & 0x3;
+			uint3 as_lod1_coord = voxel_coord >> 4;
+
+			if (any(as_lod1_coord != cached_lod1_coord))
+			{
+				// FIX: apply toroidal wrap to LOD1 (parity with LOD0)
+				uint3 lod1_phys = (uint3(VoxelLogicStartCoord.xyz) / 4u + as_lod1_coord)
+				                % (uint3(VoxelBrickVolumeSize.xyz)  / 4u);
+				as_lod1_cache[0] = HierarchicalVoxelAccelerationStructureLOD1.Load(uint4(lod1_phys.x * 2u + 0u, lod1_phys.yz, 0));
+				as_lod1_cache[1] = HierarchicalVoxelAccelerationStructureLOD1.Load(uint4(lod1_phys.x * 2u + 1u, lod1_phys.yz, 0));
+				cached_lod1_coord = as_lod1_coord;
+			}
+			as_data = as_lod1_cache;
+		}
+		else
+		{
+			sub_coord_in_block = voxel_coord & 0x3;
+			uint3 as_lod0_coord = voxel_coord >> 2;
+
+			if (any(as_lod0_coord != cached_lod0_coord))
+			{
+				uint3 lod0_phys = (uint3(VoxelLogicStartCoord.xyz) + as_lod0_coord)
+				                %  uint3(VoxelBrickVolumeSize.xyz);
+				as_lod0_cache[0] = HierarchicalVoxelAccelerationStructureLOD0.Load(uint4(lod0_phys.x * 2u + 0u, lod0_phys.yz, 0));
+				as_lod0_cache[1] = HierarchicalVoxelAccelerationStructureLOD0.Load(uint4(lod0_phys.x * 2u + 1u, lod0_phys.yz, 0));
+				cached_lod0_coord = as_lod0_coord;
+			}
+			as_data = as_lod0_cache;
+		}
+
+		// ---- Occupancy: byte (sub-block) + bit (single voxel) ----
+		uint3 block_macro = sub_coord_in_block >> 1;
+		uint3 block_micro = sub_coord_in_block & 0x1;
+		uint  byte_index  = (block_macro.y << 2) | (block_macro.z << 1) | block_macro.x;
+		uint  bit_index   = (block_micro.y << 2) | (block_micro.z << 1) | block_micro.x;
+
+		uint byte_val = (byte_index < 4u)
+			? ((as_data.x >> (byte_index * 8u))         & 0xffu)
+			: ((as_data.y >> ((byte_index - 4u) * 8u))  & 0xffu);
+
+		uint valid_block;
+		if (level_index == max_as_level)
+			valid_block = as_data.x | as_data.y;                  // whole AS cell
+		else if (level_index & 0x1)
+			valid_block = byte_val;                                // byte tile (2^3 voxels)
+		else
+			valid_block = byte_val & (1u << bit_index);            // single voxel or LOD0 brick
+
+		// ---- Branch: empty vs hit vs descend ----
+		uint align_mask = ~((1u << level_index) - 1u);
+
+		if (valid_block == 0u)
+		{
+			// snap to current-level lower corner and try a coarser level next iter
+			voxel_coord &= uint3(align_mask, align_mask, align_mask);
+			need_expand = 1;
+		}
+		else
+		{
+			if (voxel_in_block_size == 1u)
+			{
+				hit_voxel = 1;
+				// hit_distance already up to date from last DDA step
+				as_block_min    = float3(voxel_coord) * VoxelLength;
+				as_block_max    = as_block_min + VoxelLength;
+				as_block_center = as_block_min + 0.5f * VoxelLength;
+				break;
+			}
+			else
+			{
+				// ---- DESCEND ----
+				// Save parent coord (masked at current level) for the "back-in-parent" early-out
+				uint parent_mask = ~((1u << (level_index + 1u)) - 1u);
+				expand_state = uint4(voxel_coord & uint3(parent_mask, parent_mask, parent_mask), voxel_in_block_size);
+
+				voxel_in_block_size >>= 1;
+				level_index         -= 1;
+
+				// Parent block's true center (independent of stale as_block_center)
+				uint3 parent_corner = voxel_coord & uint3(align_mask, align_mask, align_mask);
+				float3 parent_center = (float3(parent_corner) + float(voxel_in_block_size)) * VoxelLength;
+
+				// Pick the child octant intersect_pos falls into (only meaningful if we did not just expand)
+				uint3 child_offset = CustomSelectUint(
+					(intersect_pos - parent_center) >= float3(0.f, 0.f, 0.f),
+					uint3(1, 1, 1), uint3(0, 0, 0)) * voxel_in_block_size;
+				voxel_coord = parent_corner + child_offset * (1u - need_expand);
+
+				need_expand = 0;
+			}
+		}
+
+		// ---- Geometry of current block (single update, reused below) ----
+		as_block_min    = float3(voxel_coord) * VoxelLength;
+		as_block_max    = as_block_min + float(voxel_in_block_size) * VoxelLength;
+		as_block_center = (as_block_min + as_block_max) * 0.5f;
+
+		// ---- DDA step (only when we need to advance to next block) ----
+		if (need_expand)
+		{
+			// t to exit on each axis: ((box_max or box_min) - p) / dir
+			//   = ((box_max - p) when dir>0 else (box_min - p)) * invDir
+			float3 boxExit = (stepDir > 0) ? as_block_max : as_block_min;
+			float3 tMax    = (boxExit - intersect_pos) * invDir;
+			tMax = max(tMax, float3(0.f, 0.f, 0.f));
+
+			float distance = min(tMax.x, min(tMax.y, tMax.z)) + HIT_EPS * VoxelLength;
+
+			hit_distance += distance;
+			intersect_pos = origin_local + hit_distance * sample_dir;
+
+			voxel_coord = uint3(intersect_pos / VoxelLength);
+			voxel_coord &= uint3(align_mask, align_mask, align_mask);
+
+			// If we are still inside a known-non-empty parent, skip the next ASCEND attempt
+			uint check_size = min(voxel_in_block_size << 1u, 0x10u);
+			uint check_mask = ~(check_size - 1u);
+			if (all((voxel_coord & uint3(check_mask, check_mask, check_mask)) == expand_state.xyz)
+			    && check_size == expand_state.w)
+			{
+				need_expand = 0;
+			}
+
+			num_step++;
+
+			as_block_min    = float3(voxel_coord) * VoxelLength;
+			as_block_max    = as_block_min + float(voxel_in_block_size) * VoxelLength;
+			as_block_center = (as_block_min + as_block_max) * 0.5f;
+		}
+	}
+
+	// ---- Populate output (same fields the original fills) ----
+	trace_dir_data.voxel_as_coord_lod0    = cached_lod0_coord;
+	trace_dir_data.voxel_as_coord_lod1    = cached_lod1_coord;
+	trace_dir_data.as_block_min           = as_block_min;
+	trace_dir_data.as_block_max           = as_block_max;
+	trace_dir_data.as_block_center        = as_block_center;
+	trace_dir_data.voxel_coord            = voxel_coord;
+	trace_dir_data.need_expand            = need_expand;
+	trace_dir_data.expand_state           = expand_state;
+	trace_dir_data.intersect_pos          = intersect_pos;
+	trace_dir_data.hit_voxel              = hit_voxel;
+	trace_dir_data.num_step               = num_step;
+	trace_dir_data.level_index            = level_index;
+	trace_dir_data.hit_val                = half3(0, 0, 0);
+	trace_dir_data.hit_distance           = (half)hit_distance;
+	trace_dir_data.hit_normal_dot         = (half)0.f;
+	trace_dir_data.voxel_in_block_size    = voxel_in_block_size;
+	trace_dir_data.as_cache_data_lod0     = as_lod0_cache;
+	trace_dir_data.as_cache_data_lod1     = as_lod1_cache;
+	trace_dir_data.hit_pos_ws             = start_pos + sample_dir * hit_distance;
+}
+
+
+// get radiance and normal from voxel scene
+// t_scene_voxel_iso
+// t_voxel_brick_lookup_table
+// u_voxel_volume_min:          min world position of voxel volume
+// u_voxel_length:              size of voxel, default value: 3
+// u_voxel_logic_start_coord:   origin coord of voxel in voxel volume
+// u_voxel_brick_volume_size:   size of voxel volume in world space
+// u_brickpool_dim:             data pool of voxel, 4x4x4 per brick
+
+// void GetVoxelRadianceAndNormal(float3 world_pos, inout half3 radiance, inout half3 normal)
+// {
+// 	radiance = 0.f;
+// 	normal = 0.f;
+
+// 	// transform sample point from world space to voxel volume space
+// 	float3 sample_pos = world_pos - VoxelVolumeMin.xyz;
+// 	uint3 brick_coord = max(0, sample_pos / (VoxelLength * 4));
+// 	uint3 actual_brick_coord = (VoxelLogicStartCoord.xyz + brick_coord) % VoxelBrickVolumeSize.xyz;
+// 	int brick_index;
+// 	brick_index = VoxelBrickLookupTable.Load(uint4(actual_brick_coord.xyz, 0));
+// 	brick_index--;
+// 	// get data if voxel brick is valid
+// 	if(brick_index > 0)
+// 	{
+// 		// get start coord of voxel data in data pool
+// 		uint2 brick_pool_coord = uint2(brick_index % BrickPoolDim.x, brick_index / BrickPoolDim.x);
+// 		uint3 voxel_data_start_coord = uint3(brick_pool_coord.x * 4, brick_pool_coord.y * 4, 0);
+
+// 		// get coord of voxel in brick
+// 		float3 cur_voxel_brick_min = VoxelLength * 4 * brick_coord;
+// 		uint3 voxel_coord_in_brick = (sample_pos - cur_voxel_brick_min) / VoxelLength;
+
+// 		voxel_data_start_coord += voxel_coord_in_brick;
+
+// 		uint3 voxel_coord = voxel_data_start_coord;
+// 		uint3 voxel_coord0 = uint3(voxel_coord.x * 2 + 0, voxel_coord.yz);
+// 		uint3 voxel_coord1 = uint3(voxel_coord.x * 2 + 1, voxel_coord.yz);
+
+// 		uint timer = 0;
+// 		uint a = 0;
+// 		uint b = 0;
+// 		a = SceneVoxelIso.Load(uint4(voxel_coord0, 0));
+// 		b = SceneVoxelIso.Load(uint4(voxel_coord1, 0));
+// 		radiance = ConvertR11G11B10ToFloat3(a);
+		
+// 		VoxelInfo voxel_info;
+// 		normal = ConverR32ToVoxelInfo(b, voxel_info);
+// 	}
+// }
