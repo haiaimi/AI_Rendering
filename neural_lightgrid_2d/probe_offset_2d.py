@@ -23,13 +23,14 @@
 运行:
   python3 probe_offset_2d.py                # 默认 3x3 probe, 每 cell 5x5 细分
   python3 probe_offset_2d.py --sub-n 9      # 每 cell 9x9 细分
-  python3 probe_offset_2d.py --grid-n 5 --sub-n 9 --res 320
+  python3 probe_offset_2d.py --grid-n 7 --sub-n 9 --res 320
 输出: result_offset.png
 """
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -39,6 +40,93 @@ from demo import Scene2D, Wall, PointLight, L  # noqa: E402
 
 import matplotlib  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 场景: 竖墙 + 水平墙 (转角), 多光源
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class HWall:
+    """水平线段墙 y = y0, x in [x0, x1]"""
+
+    y0: float
+    x0: float
+    x1: float
+
+
+@dataclass
+class ProbeOffsetScene(Scene2D):
+    """扩展 Scene2D: 支持水平墙段, 用于 L 形转角。"""
+
+    h_walls: list[HWall] = field(default_factory=list)
+
+    def _segments_blocked_vec(self, P: np.ndarray, b: np.ndarray) -> np.ndarray:
+        blocked = super()._segments_blocked_vec(P, b)
+        if not self.h_walls:
+            return blocked
+        Ax, Ay = P[:, 0], P[:, 1]
+        Bx, By = float(b[0]), float(b[1])
+        for w in self.h_walls:
+            same_side = (Ay - w.y0) * (By - w.y0) > 0
+            dy = By - Ay
+            near_zero = np.abs(dy) < 1e-12
+            safe_dy = np.where(near_zero, 1.0, dy)
+            t = (w.y0 - Ay) / safe_dy
+            x_hit = Ax + t * (Bx - Ax)
+            in_t = (t >= 0.0) & (t <= 1.0)
+            in_x = (x_hit >= w.x0 - 1e-6) & (x_hit <= w.x1 + 1e-6)
+            blocked |= (~same_side) & (~near_zero) & in_t & in_x
+        return blocked
+
+
+def make_offset_demo_scene(size: float = 1.0) -> ProbeOffsetScene:
+    """多房间 + L 形转角 + 5 光源的复杂 2D 场景。
+
+    布局 (俯视图, y 向上):
+      - 左区: 上下两室, 竖墙 x=0.38 带两个门洞
+      - 中区: 走廊, 水平墙形成 L 转角连接左右
+      - 右区: 凹室 + 竖墙分隔, 多光源制造明暗对比
+    """
+    return ProbeOffsetScene(
+        size=size,
+        walls=[
+            # 左区分隔墙 (x=0.38): 上/中/下三段, 两个门洞
+            Wall(x0=0.38, y0=0.00, y1=0.28),
+            Wall(x0=0.38, y0=0.44, y1=0.56),
+            Wall(x0=0.38, y0=0.72, y1=1.00),
+            # 中区竖墙 (x=0.60): 上下留走廊
+            Wall(x0=0.60, y0=0.00, y1=0.20),
+            Wall(x0=0.60, y0=0.80, y1=1.00),
+            # 右区竖墙 (x=0.80)
+            Wall(x0=0.80, y0=0.25, y1=0.75),
+        ],
+        h_walls=[
+            # L 转角: 左墙下端接水平墙向右
+            HWall(y0=0.28, x0=0.38, x1=0.60),
+            HWall(y0=0.72, x0=0.38, x1=0.60),
+            # 中区→右区 L 转角
+            HWall(y0=0.20, x0=0.60, x1=0.80),
+            HWall(y0=0.80, x0=0.60, x1=0.80),
+            # 左下小隔间顶墙
+            HWall(y0=0.44, x0=0.10, x1=0.38),
+            # 右下凹角
+            HWall(y0=0.55, x0=0.80, x1=0.95),
+        ],
+        lights=[
+            PointLight(np.array([0.16, 0.84]), 5.0, radius=0.04,
+                       falloff_softness=0.7),
+            PointLight(np.array([0.20, 0.14]), 4.0, radius=0.035,
+                       falloff_softness=0.85),
+            PointLight(np.array([0.48, 0.50]), 3.2, radius=0.04,
+                       falloff_softness=1.0),
+            PointLight(np.array([0.72, 0.88]), 4.5, radius=0.045,
+                       falloff_softness=0.65),
+            PointLight(np.array([0.90, 0.18]), 3.8, radius=0.03,
+                       falloff_softness=0.75),
+        ],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -276,12 +364,12 @@ def reconstruct_field(
 def _blocked_pairwise(scene: Scene2D, A: np.ndarray, B: np.ndarray) -> np.ndarray:
     """逐行可见性: A[i] → B[i] 的线段是否被任一墙挡。A,B 都是 (M,2)。"""
     M = A.shape[0]
-    if not scene.walls:
+    if not scene.walls and not getattr(scene, "h_walls", None):
         return np.zeros(M, dtype=bool)
+    blocked = np.zeros(M, dtype=bool)
     Ax, Ay = A[:, 0], A[:, 1]
     Bx, By = B[:, 0], B[:, 1]
-    blocked = np.zeros(M, dtype=bool)
-    for w in scene.walls:
+    for w in scene.walls or []:
         same_side = (Ax - w.x0) * (Bx - w.x0) > 0
         dx = Bx - Ax
         near_zero = np.abs(dx) < 1e-12
@@ -291,6 +379,16 @@ def _blocked_pairwise(scene: Scene2D, A: np.ndarray, B: np.ndarray) -> np.ndarra
         in_t = (t >= 0.0) & (t <= 1.0)
         in_y = (y_hit >= w.y0 - 1e-6) & (y_hit <= w.y1 + 1e-6)
         blocked |= (~same_side) & (~near_zero) & in_t & in_y
+    for w in getattr(scene, "h_walls", None) or []:
+        same_side = (Ay - w.y0) * (By - w.y0) > 0
+        dy = By - Ay
+        near_zero = np.abs(dy) < 1e-12
+        safe = np.where(near_zero, 1.0, dy)
+        t = (w.y0 - Ay) / safe
+        x_hit = Ax + t * (Bx - Ax)
+        in_t = (t >= 0.0) & (t <= 1.0)
+        in_x = (x_hit >= w.x0 - 1e-6) & (x_hit <= w.x1 + 1e-6)
+        blocked |= (~same_side) & (~near_zero) & in_t & in_x
     return blocked
 
 
@@ -432,6 +530,17 @@ def eval_offset_mlp(params: dict, P: np.ndarray) -> np.ndarray:
     return out * params["y_std"] + params["y_mean"]
 
 
+def bake_offset_to_subprobes(offset_fn, sub_pos: np.ndarray) -> np.ndarray:
+    """把 offset_fn(P)->(M,2) 只在细分 probe 位置推理一次, 解压成偏移网格。
+
+    这对应真实 runtime 管线: 先把 (压缩的) MLP 解压/推理到细分 probe 上,
+    存成偏移网格; 之后逐像素只做"采样细分 probe 偏移网格"(双线性), 不再跑 MLP。
+    sub_pos: (Cy,Cx,sub_n,sub_n,2) → 返回同形状偏移网格。"""
+    shape = sub_pos.shape
+    off = offset_fn(sub_pos.reshape(-1, 2))
+    return off.reshape(shape)
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -441,19 +550,7 @@ def run(res: int = 256, sub_n: int = 5, grid_n: int = 3) -> None:
     size = 1.0
     margin = 0.1
 
-    scene = Scene2D(
-        size=size,
-        walls=[
-            # 中间靠右 (x=0.65) 一面竖墙, 中间留洞 y∈[0.42, 0.58]
-            Wall(x0=0.65, y0=0.00, y1=0.42),
-            Wall(x0=0.65, y0=0.58, y1=1.00),
-        ],
-        lights=[
-            # 墙左侧的光源, 光会穿过洞口照到右侧中段
-            PointLight(np.array([0.22, 0.5]), 3.0, radius=0.04,
-                       falloff_softness=0.6),
-        ],
-    )
+    scene = make_offset_demo_scene(size=size)
 
     probe_pos = make_probe_grid(grid_n, margin, size)
     probe_val = irradiance_batch(scene, probe_pos)
@@ -498,6 +595,8 @@ def _decorate(ax, scene, probe_pos, field, size, show_sub=False):
     """画墙 / 洞口 / probe / 光源 / (可选) 细分点。"""
     for w in scene.walls or []:
         ax.plot([w.x0, w.x0], [w.y0, w.y1], color="#00FFFF", lw=2.5, alpha=0.95)
+    for w in getattr(scene, "h_walls", None) or []:
+        ax.plot([w.x0, w.x1], [w.y0, w.y0], color="#00FFFF", lw=2.5, alpha=0.95)
     # 洞口 (相邻墙段之间的 gap) 黄色虚线
     wl = sorted(scene.walls or [], key=lambda w: (w.x0, w.y0))
     for i in range(len(wl) - 1):
@@ -605,12 +704,7 @@ def run_mlp(
 ) -> None:
     """把偏移场训练成 MLP, 对比: 漏光 / 离散网格 / 解析连续 / MLP。"""
     size, margin = 1.0, 0.1
-    scene = Scene2D(
-        size=size,
-        walls=[Wall(0.65, 0.0, 0.42), Wall(0.65, 0.58, 1.0)],
-        lights=[PointLight(np.array([0.22, 0.5]), 3.0, radius=0.04,
-                           falloff_softness=0.6)],
-    )
+    scene = make_offset_demo_scene(size=size)
     probe_pos = make_probe_grid(grid_n, margin, size)
     probe_val = irradiance_batch(scene, probe_pos)
     field = build_offset_field(scene, probe_pos, grid_n, sub_n, margin, size)
@@ -636,38 +730,56 @@ def run_mlp(
         n_train=n_train, hidden=hidden, n_hidden=n_hidden,
         n_freqs=n_freqs, steps=steps,
     )
-    mlp_field = reconstruct_field_offsetfn(
-        res, probe_val, lambda P: eval_offset_mlp(mlp, P),
+    # === 管线: 先把 MLP 推理(解压)到细分 probe 网格, runtime 再采样细分 probe ===
+    # 与离散网格走完全相同的采样路径 (sample_offset 双线性), 只是网格里的偏移
+    # 来源不同: 离散=解析烘焙, MLP=网络解压。逐像素不再跑 MLP。
+    mlp_offsets = bake_offset_to_subprobes(
+        lambda P: eval_offset_mlp(mlp, P), field["sub_pos"]
+    )
+    mlp_field = reconstruct_field(
+        res, probe_val, mlp_offsets, grid_n, sub_n, margin, size
+    )
+    # 逐像素跑 MLP: 每个像素直接 eval_offset_mlp, 不经细分 probe 网格
+    mlp_perpixel = reconstruct_field_offsetfn(
+        res, probe_val,
+        lambda P: eval_offset_mlp(mlp, P),
         grid_n, margin, size,
     )
 
     def mse(a):
         return float(np.mean((a - gt) ** 2))
 
-    m_naive, m_disc, m_ana, m_mlp = mse(naive), mse(disc), mse(ana), mse(mlp_field)
+    m_naive = mse(naive)
+    m_disc = mse(disc)
+    m_ana = mse(ana)
+    m_mlp = mse(mlp_field)
+    m_mlp_pp = mse(mlp_perpixel)
     # 存储量对比: 离散网格 floats vs MLP params
     disc_floats = (grid_n - 1) ** 2 * sub_n * sub_n * 2
     print("\n=== 偏移场重建 MSE 对比 (越低越好) ===")
-    print(f"  双线性(漏光, 无偏移)       = {m_naive:.5f}")
-    print(f"  离散 {sub_n}x{sub_n} 偏移网格 "
-          f"({disc_floats} floats)   = {m_disc:.5f}")
-    print(f"  解析连续偏移 (sub_n→∞ 上限)  = {m_ana:.5f}")
-    print(f"  MLP 偏移 ({mlp['n_params']} params)        = {m_mlp:.5f}")
+    print(f"  双线性(漏光, 无偏移)            = {m_naive:.5f}")
+    print(f"  离散 {sub_n}x{sub_n} 偏移网格(解析烘焙) "
+          f"({disc_floats} floats) = {m_disc:.5f}")
+    print(f"  MLP→细分probe→采样 ({mlp['n_params']} params)   = {m_mlp:.5f}")
+    print(f"  MLP 逐像素推理 ({mlp['n_params']} params)      = {m_mlp_pp:.5f}")
+    print(f"  解析连续偏移 (逐像素, sub_n→∞ 上限)    = {m_ana:.5f}")
+    print(f"\n  [细分采样 vs 逐像素] MSE 差 = {m_mlp - m_mlp_pp:+.5f}  "
+          f"(细分网格双线性平滑带来的额外误差)")
 
     _visualize_mlp(
-        scene, probe_pos, gt, naive, disc, ana, mlp_field,
-        m_naive, m_disc, m_ana, m_mlp,
-        field, mlp, probe_pos, grid_n, sub_n, margin, size, res,
+        scene, probe_pos, gt, naive, disc, ana, mlp_field, mlp_perpixel,
+        m_naive, m_disc, m_ana, m_mlp, m_mlp_pp,
+        field, mlp, mlp_offsets, grid_n, sub_n, margin, size, res,
     )
 
 
 def _visualize_mlp(
-    scene, probe_pos, gt, naive, disc, ana, mlp_field,
-    m_naive, m_disc, m_ana, m_mlp,
-    field, mlp, _pp, grid_n, sub_n, margin, size, res,
+    scene, probe_pos, gt, naive, disc, ana, mlp_field, mlp_perpixel,
+    m_naive, m_disc, m_ana, m_mlp, m_mlp_pp,
+    field, mlp, mlp_offsets, grid_n, sub_n, margin, size, res,
 ):
     vmax = float(max(gt.max(), naive.max(), 1e-8))
-    fig, axes = plt.subplots(2, 3, figsize=(16, 10))
+    fig, axes = plt.subplots(2, 4, figsize=(20, 10))
 
     def show(ax, data, title, cmap="inferno", vmin=0, vmax_=vmax):
         im = ax.imshow(data, origin="lower", extent=[0, 1, 0, 1],
@@ -681,37 +793,47 @@ def _visualize_mlp(
          L(f"双线性 (漏光)  MSE={m_naive:.4f}",
            f"Bilinear (leak)  MSE={m_naive:.4f}"))
     show(axes[0, 2], disc,
-         L(f"离散 {sub_n}x{sub_n} 偏移网格  MSE={m_disc:.4f}",
-           f"Discrete {sub_n}x{sub_n} grid  MSE={m_disc:.4f}"))
-    show(axes[1, 0], ana,
-         L(f"解析连续偏移 (上限)  MSE={m_ana:.4f}",
-           f"Analytic offset  MSE={m_ana:.4f}"))
-    show(axes[1, 1], mlp_field,
-         L(f"MLP 偏移 ({mlp['n_params']}p)  MSE={m_mlp:.4f}",
-           f"MLP offset ({mlp['n_params']}p)  MSE={m_mlp:.4f}"))
+         L(f"离散 {sub_n}x{sub_n} 网格(解析烘焙)  MSE={m_disc:.4f}",
+           f"Discrete {sub_n}x{sub_n} (analytic)  MSE={m_disc:.4f}"))
+    show(axes[0, 3], ana,
+         L(f"解析连续偏移 (逐像素, 上限)  MSE={m_ana:.4f}",
+           f"Analytic (per-pixel, bound)  MSE={m_ana:.4f}"))
+    show(axes[1, 0], mlp_field,
+         L(f"MLP→细分probe→采样 ({mlp['n_params']}p)  MSE={m_mlp:.4f}",
+           f"MLP→subprobe→sample ({mlp['n_params']}p)  MSE={m_mlp:.4f}"))
+    show(axes[1, 1], mlp_perpixel,
+         L(f"MLP 逐像素推理 ({mlp['n_params']}p)  MSE={m_mlp_pp:.4f}",
+           f"MLP per-pixel ({mlp['n_params']}p)  MSE={m_mlp_pp:.4f}"))
 
-    # 第 6 格: MLP 偏移 vs 解析偏移 的误差幅度 (看 MLP 在哪学不准)
+    # 细分采样 vs 逐像素 MLP 的重建差
+    diff_pp = mlp_field - mlp_perpixel
+    err_max = float(np.percentile(np.abs(diff_pp), 99)) or 1e-3
+    show(axes[1, 2], diff_pp,
+         L("细分采样 − 逐像素 MLP",
+           "subprobe sample − per-pixel MLP"),
+         cmap="bwr", vmin=-err_max, vmax_=err_max)
+
+    # 细分 probe 偏移网格: MLP 解压 vs 解析烘焙
     xs = np.linspace(0, size, res)
     ys = np.linspace(0, size, res)
     X, Y = np.meshgrid(xs, ys)
     P = np.stack([X.ravel(), Y.ravel()], axis=1)
-    off_ana = analytic_offset(scene, P, probe_pos, grid_n, margin, size)
-    off_mlp = eval_offset_mlp(mlp, P)
-    err_mag = np.linalg.norm(off_mlp - off_ana, axis=1).reshape(res, res)
-    ax = axes[1, 2]
+    off_mlp = sample_offset(P, mlp_offsets, grid_n, sub_n, margin, size)
+    off_disc = sample_offset(P, field["offsets"], grid_n, sub_n, margin, size)
+    err_mag = np.linalg.norm(off_mlp - off_disc, axis=1).reshape(res, res)
+    ax = axes[1, 3]
     im = ax.imshow(err_mag, origin="lower", extent=[0, 1, 0, 1],
                    cmap="magma", aspect="equal")
-    ax.set_title(L("MLP偏移 − 解析偏移  |误差|",
-                   "|MLP offset − analytic|"), fontsize=10)
+    ax.set_title(L("细分probe偏移: MLP解压 − 解析烘焙  |误差|",
+                   "subprobe offset: MLP − analytic  |err|"), fontsize=10)
     _decorate(ax, scene, probe_pos, field, size)
     plt.colorbar(im, ax=ax, fraction=0.046)
 
     fig.suptitle(
-        L(f"偏移场 MLP 化  |  {grid_n}x{grid_n} probe  |  "
-          f"漏光 {m_naive:.4f} → 离散 {m_disc:.4f} / 解析 {m_ana:.4f} / "
-          f"MLP {m_mlp:.4f} ({mlp['n_params']} params)",
-          f"Offset field as MLP  |  leak {m_naive:.4f} → disc {m_disc:.4f} / "
-          f"analytic {m_ana:.4f} / MLP {m_mlp:.4f}"),
+        L(f"MLP 对比  |  {grid_n}x{grid_n} probe, {sub_n}x{sub_n} 细分  |  "
+          f"细分采样 {m_mlp:.4f} vs 逐像素 {m_mlp_pp:.4f} vs 解析上限 {m_ana:.4f}",
+          f"MLP compare  |  subprobe {m_mlp:.4f} vs per-pixel {m_mlp_pp:.4f} "
+          f"vs analytic {m_ana:.4f}"),
         fontsize=12,
     )
     fig.tight_layout(rect=[0, 0, 1, 0.96])
